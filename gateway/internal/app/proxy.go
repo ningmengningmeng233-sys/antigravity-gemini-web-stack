@@ -249,13 +249,56 @@ func pickProxyWithCapacity() (Proxy, bool) {
 	return p, ok
 }
 
-// pickProxyPreferring 优先挑 preferID 那个出口，它不可用或没容量时才轮询别的。
-//
-// 为什么要粘住：cookie 池和代理池各自独立轮转的话，同一个 Google 账号会在几十个
-// 出口 IP 之间来回跳 —— 这在 Google 眼里正是账号共享的特征。粘不住时宁可换出口
-// 也不排队等，可用性优先。
+// hasConfiguredProxies 判断当前是否配置了代理池（只要池子里有代理记录，即使全部停用或冷却中，也算已配代理池，绝不允许保活悄悄直连漏本机 IP）。
+func hasConfiguredProxies() bool {
+	proxyMu.RLock()
+	n := len(proxyCache)
+	proxyMu.RUnlock()
+	return n > 0 || strings.TrimSpace(cfg.Proxy) != ""
+}
+
+const maxProxyWheelWeight = 64
+
+// buildWeightedProxyWheel 按真实权重构建交错加权轮询环（所有代理权重相等时退化为原顺序 1:1 环）。
+func buildWeightedProxyWheel(pool []Proxy) []Proxy {
+	if len(pool) <= 1 {
+		return pool
+	}
+	weights := make([]int, len(pool))
+	maxW := 1
+	allOne := true
+	for i, p := range pool {
+		w := effectiveProxyWeight(p.Weight)
+		if w > maxProxyWheelWeight {
+			w = maxProxyWheelWeight
+		}
+		weights[i] = w
+		if w > maxW {
+			maxW = w
+		}
+		if w != 1 {
+			allOne = false
+		}
+	}
+	if allOne {
+		return pool
+	}
+	wheel := make([]Proxy, 0, len(pool)*2)
+	for r := 0; r < maxW; r++ {
+		for i, p := range pool {
+			if weights[i] > r {
+				wheel = append(wheel, p)
+			}
+		}
+	}
+	return wheel
+}
+
+// pickProxyPreferring 优先挑 preferID 那个出口；
+// 开启 strict_proxy_binding 且 preferID 仍是池中已启用代理时，冷却或满载绝不漂移换到其它出口；
+// 未绑定（preferID<=0）或非严格模式下按 proxies.weight 加权轮询选择有容量的健康代理。
 // When no route can be selected, reason is either a true slot limit
-// (concurrent/rpm/rph/mixed), or "unavailable" when all proxy circuits
+// (concurrent/rpm/rph/mixed), "cooling", or "unavailable" when all proxy circuits
 // are disabled or cooling down. Do not conflate those cases.
 func pickProxyPreferring(preferID int64) (Proxy, bool, string) {
 	proxyMu.RLock()
@@ -265,6 +308,25 @@ func pickProxyPreferring(preferID int64) (Proxy, bool, string) {
 	}
 	now := time.Now().Unix()
 	cooldown := rtCfg().ProxyCooldownMin
+
+	if preferID > 0 && rtCfg().StrictProxyBinding {
+		for _, p := range proxyCache {
+			if p.ID == preferID {
+				if p.Enabled {
+					if !proxyUsable(p, now, cooldown) {
+						return Proxy{}, false, "cooling"
+					}
+					if ok, reason := trySlotAcquire(p.ID); ok {
+						return p, true, ""
+					} else {
+						return Proxy{}, false, reason
+					}
+				}
+				break // 已手动停用：绑定失效，允许重新按权重分配
+			}
+		}
+	}
+
 	var pool []Proxy
 	for _, p := range proxyCache {
 		if proxyUsable(p, now, cooldown) {
@@ -290,14 +352,19 @@ func pickProxyPreferring(preferID int64) (Proxy, bool, string) {
 				} else {
 					addReason(reason)
 				}
-				break // 绑的那个满了，往下走正常轮询
+				break
 			}
 		}
 	}
-	// 从轮询起点开始,找第一个 slot 没满的
+	wheel := buildWeightedProxyWheel(pool)
 	start := atomic.AddUint64(&proxyCursor, 1) - 1
-	for i := 0; i < len(pool); i++ {
-		p := pool[(int(start)+i)%len(pool)]
+	tried := make(map[int64]bool, len(pool))
+	for i := 0; i < len(wheel); i++ {
+		p := wheel[(int(start)+i)%len(wheel)]
+		if tried[p.ID] {
+			continue
+		}
+		tried[p.ID] = true
 		if ok, reason := trySlotAcquire(p.ID); ok {
 			return p, true, ""
 		} else {
@@ -305,6 +372,60 @@ func pickProxyPreferring(preferID int64) (Proxy, bool, string) {
 		}
 	}
 	return Proxy{}, false, blockedReason
+}
+
+// pickHealthyProxyForBind 在非严格绑定模式下为未绑定/原代理已失效的账号挑选一条当前健康的代理用于绑定。
+// 按「当前已绑启用账号数 / weight 最小 → weight 更高 → fail_count 更少 → ID 更小」挑选。
+func pickHealthyProxyForBind() (Proxy, bool) {
+	proxyMu.RLock()
+	now := time.Now().Unix()
+	cooldown := rtCfg().ProxyCooldownMin
+	var usable []Proxy
+	for _, p := range proxyCache {
+		if proxyUsable(p, now, cooldown) && strings.TrimSpace(p.URL) != "" {
+			usable = append(usable, p)
+		}
+	}
+	proxyMu.RUnlock()
+	if len(usable) == 0 {
+		return Proxy{}, false
+	}
+
+	counts := make(map[int64]int, len(usable))
+	for _, a := range accountList() {
+		if a.Status == "enabled" && a.ProxyID > 0 {
+			counts[a.ProxyID]++
+		}
+	}
+
+	best := usable[0]
+	for _, cand := range usable[1:] {
+		bc, cc := counts[best.ID], counts[cand.ID]
+		bw, cw := effectiveProxyWeight(best.Weight), effectiveProxyWeight(cand.Weight)
+		lhs, rhs := int64(cc)*int64(bw), int64(bc)*int64(cw)
+		if lhs != rhs {
+			if lhs < rhs {
+				best = cand
+			}
+			continue
+		}
+		if cw != bw {
+			if cw > bw {
+				best = cand
+			}
+			continue
+		}
+		if cand.FailCount != best.FailCount {
+			if cand.FailCount < best.FailCount {
+				best = cand
+			}
+			continue
+		}
+		if cand.ID < best.ID {
+			best = cand
+		}
+	}
+	return best, true
 }
 
 // recordProxyResult 回写一次请求的结果，并同步更新内存里那一条。
@@ -420,6 +541,9 @@ func proxyUpdate(id int64, name, url string, enabled *bool, weight *int) error {
 func proxyDelete(id int64) error {
 	_, err := getDB().Exec(`DELETE FROM proxies WHERE id=?`, id)
 	if err == nil {
+		proxyHealthMu.Lock()
+		delete(proxyHealthSnap, id)
+		proxyHealthMu.Unlock()
 		loadProxies()
 	}
 	return err
@@ -621,29 +745,16 @@ func proxyCheckSnapshotByID(id int64) (ProxyCheckSnapshot, bool) {
 }
 
 func defaultProxyProbe(ctx context.Context, proxyURL string) (int, error) {
-	u, err := url.Parse(strings.TrimSpace(proxyURL))
-	if err != nil {
+	trimmed := strings.TrimSpace(proxyURL)
+	if _, err := url.Parse(trimmed); err != nil {
 		return 0, fmt.Errorf("invalid proxy url: %w", err)
-	}
-	tr := &http.Transport{
-		Proxy:               http.ProxyURL(u),
-		TLSHandshakeTimeout: 5 * time.Second,
-		DisableKeepAlives:   true,
-		ForceAttemptHTTP2:   false,
-	}
-	defer tr.CloseIdleConnections()
-	client := &http.Client{
-		Transport: tr,
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, proxyCheckTarget, nil)
 	if err != nil {
 		return 0, err
 	}
 	applyChromeHeaders(req)
-	resp, err := client.Do(req)
+	resp, err := stdlibClientWithin(trimmed, int(proxyCheckTimeout.Seconds())).Do(req)
 	if err != nil {
 		return 0, err
 	}
@@ -827,13 +938,15 @@ func rebalanceAccountProxies(force bool) ProxyRebalanceResult {
 		best := enabledProxies[0]
 		for _, cand := range enabledProxies[1:] {
 			bc, cc := counts[best.ID], counts[cand.ID]
-			if cc != bc {
-				if cc < bc {
+			bw, cw := effectiveProxyWeight(best.Weight), effectiveProxyWeight(cand.Weight)
+			// 按 boundCount / max(weight, 1) 最小优先（交叉相乘零浮点误差，count=0 的空闲出口仍天然优先 1:1 铺开）
+			lhs, rhs := int64(cc)*int64(bw), int64(bc)*int64(cw)
+			if lhs != rhs {
+				if lhs < rhs {
 					best = cand
 				}
 				continue
 			}
-			bw, cw := effectiveProxyWeight(best.Weight), effectiveProxyWeight(cand.Weight)
 			if cw != bw {
 				if cw > bw {
 					best = cand

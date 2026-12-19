@@ -66,12 +66,89 @@ var (
 // 第一个参数是这个会话的标识，最后一个是下次轮转的间隔秒数。
 var rotateInitRe = regexp.MustCompile(`init\('([^']{4,64})'\s*,\s*([0-9.]+)\s*,[^)]*?([0-9.]+)\s*\)`)
 
+// rotateProxySkipError 表示已配置代理池但当前账号无可用合规代理出口，本轮主动跳过保活（绝不直连暴露本机 IP）。
+type rotateProxySkipError struct {
+	Reason string
+}
+
+func (e *rotateProxySkipError) Error() string {
+	return e.Reason
+}
+
+// resolveRotateProxyURL 为保活请求解析合规的代理出口 URL：
+//   - 未配置任何代理池时返回 ("", nil) 走直连；
+//   - 一旦配置了代理池，绝对禁止返回空 proxyURL 直连！
+//     - 若账号已绑定启用且健康的代理，直接走该绑定出口；
+//     - 若账号绑定代理处于熔断冷却：strict_proxy_binding=true 时直接跳过；false 时仅在池中有健康代理时借用健康代理，否则跳过；
+//     - 若账号未绑定（ProxyID<=0）或原代理已删除/已停用：strict_proxy_binding=false 且池中有健康代理时先分配并绑定再发保活；
+//       strict_proxy_binding=true 或无可用健康代理时直接跳过本轮保活并输出清晰日志。
+func resolveRotateProxyURL(a *CookieAccount) (string, error) {
+	if !hasConfiguredProxies() {
+		return "", nil
+	}
+	now := identityNowFn().Unix()
+	cooldown := rtCfg().ProxyCooldownMin
+	strict := rtCfg().StrictProxyBinding
+
+	if a.ProxyID > 0 {
+		if p, exists := proxyByID(a.ProxyID); exists && p.Enabled {
+			if proxyUsable(p, now, cooldown) && strings.TrimSpace(p.URL) != "" {
+				return strings.TrimSpace(p.URL), nil
+			}
+			if strict {
+				msg := fmt.Sprintf("账号 #%d 绑定的代理 #%d (%s) 处于熔断冷却期且 strict_proxy_binding=true，跳过本轮保活（绝不直连或漂移）",
+					a.ID, p.ID, p.Name)
+				logf("[rotate] %s", msg)
+				return "", &rotateProxySkipError{Reason: msg}
+			}
+			if alt, ok := pickHealthyProxyForBind(); ok {
+				logf("[rotate] 账号 #%d 原绑定代理 #%d 冷却中（strict_proxy_binding=false），本轮改用健康代理 #%d (%s) 保活",
+					a.ID, p.ID, alt.ID, alt.Name)
+				return strings.TrimSpace(alt.URL), nil
+			}
+			msg := fmt.Sprintf("账号 #%d 绑定代理冷却中且代理池无可用健康代理，跳过本轮保活（绝不直连 accounts.google.com）", a.ID)
+			logf("[rotate] %s", msg)
+			return "", &rotateProxySkipError{Reason: msg}
+		}
+	}
+
+	if strict {
+		msg := fmt.Sprintf("账号 #%d 未绑定有效启用代理（proxy_id=%d）且 strict_proxy_binding=true，跳过本轮保活（绝不直连 accounts.google.com）",
+			a.ID, a.ProxyID)
+		logf("[rotate] %s", msg)
+		return "", &rotateProxySkipError{Reason: msg}
+	}
+
+	chosen, ok := pickHealthyProxyForBind()
+	if !ok || strings.TrimSpace(chosen.URL) == "" {
+		msg := fmt.Sprintf("账号 #%d 未绑定有效代理且代理池无可用健康代理，跳过本轮保活（绝不直连 accounts.google.com）", a.ID)
+		logf("[rotate] %s", msg)
+		return "", &rotateProxySkipError{Reason: msg}
+	}
+	bindAccountProxy(a.ID, chosen.ID)
+	a.ProxyID = chosen.ID
+	logf("[rotate] 账号 #%d 未绑定有效代理（strict_proxy_binding=false），已自动分配并绑定健康代理 #%d (%s) 执行保活",
+		a.ID, chosen.ID, chosen.Name)
+	return strings.TrimSpace(chosen.URL), nil
+}
+
 // rotateAccount 给一个账号做一次保活：先用哨兵刷 1PSIDTS；哨兵没在续这个号时再刷 SIDCC。
 // 返回服务端建议的下次间隔，以及这一轮实际刷新的 cookie 名。
 func rotateAccount(a CookieAccount) (time.Duration, []string, error) {
-	proxyURL := ""
-	if a.ProxyID > 0 {
-		proxyURL = proxyURLByID(a.ProxyID)
+	if active, rem := accountUnderExtSyncLease(a.ID); active {
+		logf("[rotate] 账号 #%d 处于浏览器扩展单主控保活租约期内（剩余 %s），跳过网关主动 RotateCookies",
+			a.ID, rem.Round(time.Second))
+		return defaultRotateInterval, nil, nil
+	}
+
+	proxyURL, skipErr := resolveRotateProxyURL(&a)
+	if skipErr != nil {
+		return 0, nil, skipErr
+	}
+	if hasConfiguredProxies() && strings.TrimSpace(proxyURL) == "" {
+		msg := fmt.Sprintf("账号 #%d 在已配置代理池环境下未拿到有效代理出口，硬拦截直连保活", a.ID)
+		logf("[rotate] %s", msg)
+		return 0, nil, &rotateProxySkipError{Reason: msg}
 	}
 
 	cookie := a.Cookie
@@ -426,6 +503,9 @@ var rotateTransport = rotateDo
 // 连 User-Agent 都不发 —— 同一个账号在上游看来会因为走没走代理而呈现两种客户端。
 func rotateDo(method, url string, headers map[string]string, body []byte, proxyURL string) (
 	int, []string, []byte, error) {
+	if hasConfiguredProxies() && strings.TrimSpace(proxyURL) == "" {
+		return 0, nil, nil, &rotateProxySkipError{Reason: "代理池已配置，禁止空 proxyURL 直连 accounts.google.com"}
+	}
 	var rdr io.Reader
 	if body != nil {
 		rdr = strings.NewReader(string(body))
@@ -485,12 +565,28 @@ func rotateDo(method, url string, headers map[string]string, body []byte, proxyU
 // 就清零。之前保活 401 一概不管，死号一直显示健康、继续被挑中（#106）。
 func rotateAllAccounts() time.Duration {
 	next := defaultRotateInterval
+	dispatched := 0
 	for _, a := range accountList() {
 		if a.Status != "enabled" {
 			continue
 		}
+		if active, rem := accountUnderExtSyncLease(a.ID); active {
+			logf("[rotate] 账号 #%d 处于浏览器扩展单主控保活租约期内（剩余 %s），跳过网关主动 RotateCookies",
+				a.ID, rem.Round(time.Second))
+			continue
+		}
+		if dispatched > 0 {
+			if delay := nextRotateAccountStagger(); delay > 0 {
+				rotateSleepFn(delay)
+			}
+		}
+		dispatched++
 		iv, _, err := rotateAccount(a)
 		if err != nil {
+			var skipErr *rotateProxySkipError
+			if errors.As(err, &skipErr) {
+				continue
+			}
 			logf("[rotate] 账号 #%d 保活失败: %v", a.ID, err)
 			if rotateErrIsAuth(err) {
 				if c := checkAccountCookie(a); !c.OK {

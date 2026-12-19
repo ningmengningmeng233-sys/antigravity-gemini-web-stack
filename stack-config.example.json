@@ -51,7 +51,7 @@
       "http://127.0.0.1:10808"
     ],
     "fallback": "http://127.0.0.1:7897",
-    "strict_binding": false,
+    "strict_binding": true,
     "pool": [],
     "_pool_example": [
       {

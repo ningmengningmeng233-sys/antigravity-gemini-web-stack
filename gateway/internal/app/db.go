@@ -34,6 +34,7 @@ CREATE TABLE IF NOT EXISTS proxies (
 CREATE TABLE IF NOT EXISTS requests (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
     ts              INTEGER NOT NULL,
+    request_id      TEXT NOT NULL DEFAULT '',
     model           TEXT NOT NULL,
     upstream_model  TEXT,
     proxy_id        INTEGER,
@@ -54,6 +55,7 @@ CREATE TABLE IF NOT EXISTS requests (
 CREATE INDEX IF NOT EXISTS idx_requests_ts ON requests(ts);
 CREATE INDEX IF NOT EXISTS idx_requests_proxy ON requests(proxy_id);
 CREATE INDEX IF NOT EXISTS idx_requests_model ON requests(model);
+CREATE INDEX IF NOT EXISTS idx_requests_reqid ON requests(request_id);
 
 -- Hourly aggregate (永久保留，明细只留 30 天)
 CREATE TABLE IF NOT EXISTS stats_hourly (
@@ -119,26 +121,33 @@ CREATE TABLE IF NOT EXISTS accounts (
 CREATE INDEX IF NOT EXISTS idx_accounts_pick ON accounts(status, last_used_at);
 `
 
+func migrateSQLiteSchema(conn *sql.DB) {
+	// 幂等列迁移：老 SQLite 库补齐新增列（已存在时忽略错误，零破坏老数据库）。
+	_, _ = conn.Exec(`ALTER TABLE requests ADD COLUMN upstream_model TEXT`)
+	_, _ = conn.Exec(`ALTER TABLE requests ADD COLUMN account_id INTEGER`)
+	_, _ = conn.Exec(`ALTER TABLE requests ADD COLUMN account_label TEXT`)
+	_, _ = conn.Exec(`ALTER TABLE requests ADD COLUMN request_id TEXT NOT NULL DEFAULT ''`)
+	_, _ = conn.Exec(`CREATE INDEX IF NOT EXISTS idx_requests_reqid ON requests(request_id)`)
+	_, _ = conn.Exec(`ALTER TABLE accounts ADD COLUMN proxy_id INTEGER NOT NULL DEFAULT 0`)
+	_, _ = conn.Exec(`ALTER TABLE accounts ADD COLUMN authuser INTEGER NOT NULL DEFAULT 0`)
+	_, _ = conn.Exec(`ALTER TABLE requests DROP COLUMN prompt_preview`)
+	_, _ = conn.Exec(`ALTER TABLE requests DROP COLUMN response_preview`)
+}
+
 func getDB() *dbx {
 	dbOnce.Do(func() {
-		var driver, connStr, sqliteDir string
-		if dsnEnv := strings.TrimSpace(os.Getenv("SQL_DSN")); dsnEnv != "" {
-			curDialect, driver, connStr = detectDSN(dsnEnv)
-		} else {
-			curDialect = dialectSQLite
-			driver = "sqlite"
-			path := cfg.DBPath
-			if path == "" {
-				path = "./data/gemini.db"
-			}
-			sqliteDir = filepath.Dir(path)
-			if err := os.MkdirAll(sqliteDir, 0o755); err != nil {
-				fmt.Fprintf(os.Stderr, "[db] 建目录 %s 失败: %v\n%s", sqliteDir, err, dbPermHint(sqliteDir))
-				os.Exit(1)
-			}
-			connStr = fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)", path)
+		curDialect = dialectSQLite
+		path := cfg.DBPath
+		if path == "" {
+			path = "./data/gemini.db"
 		}
-		conn, err := sql.Open(driver, connStr)
+		sqliteDir := filepath.Dir(path)
+		if err := os.MkdirAll(sqliteDir, 0o755); err != nil {
+			fmt.Fprintf(os.Stderr, "[db] 建目录 %s 失败: %v\n%s", sqliteDir, err, dbPermHint(sqliteDir))
+			os.Exit(1)
+		}
+		connStr := fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)", path)
+		conn, err := sql.Open("sqlite", connStr)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "[db] open failed: %v\n", err)
 			os.Exit(1)
@@ -146,37 +155,25 @@ func getDB() *dbx {
 		conn.SetMaxOpenConns(8)
 		conn.SetMaxIdleConns(4)
 		conn.SetConnMaxLifetime(0)
-		// mysql/pg 驱动默认不接受多语句 Exec，按方言逐条建表。
+
+		// 若老库已有 requests 表但还没有 request_id 列，先执行幂等列迁移再建索引，防止 idx_requests_reqid 失败。
+		migrateSQLiteSchema(conn)
+
 		for _, stmt := range schemaStatements(curDialect) {
 			if _, err := conn.Exec(stmt); err != nil {
-				// mysql 的 CREATE INDEX 没有 IF NOT EXISTS，重启时重复报错，容忍。
 				if strings.HasPrefix(strings.ToUpper(strings.TrimSpace(stmt)), "CREATE INDEX") {
 					continue
 				}
-				// sqlite 最常见 SQLITE_CANTOPEN(14)：目录能进但写不了，判据+解法一起打。
-				hint := ""
-				if curDialect == dialectSQLite {
-					hint = dbPermHint(sqliteDir)
-				}
-				fmt.Fprintf(os.Stderr, "[db] 初始化失败: %v\n  语句: %s\n%s", err, stmt, hint)
+				fmt.Fprintf(os.Stderr, "[db] 初始化失败: %v\n  语句: %s\n%s", err, stmt, dbPermHint(sqliteDir))
 				os.Exit(1)
 			}
 		}
-		// 老 sqlite 库的列迁移。新库/mysql/pg 不需要（跑了也只是报错忽略），只在 sqlite 上做。
-		if curDialect == dialectSQLite {
-			_, _ = conn.Exec(`ALTER TABLE requests ADD COLUMN upstream_model TEXT`)
-			_, _ = conn.Exec(`ALTER TABLE requests ADD COLUMN account_id INTEGER`)
-			_, _ = conn.Exec(`ALTER TABLE requests ADD COLUMN account_label TEXT`)
-			_, _ = conn.Exec(`ALTER TABLE accounts ADD COLUMN proxy_id INTEGER NOT NULL DEFAULT 0`)
-			_, _ = conn.Exec(`ALTER TABLE requests DROP COLUMN prompt_preview`)
-			_, _ = conn.Exec(`ALTER TABLE requests DROP COLUMN response_preview`)
-		}
-		// authuser 列三种库的老库都要补：缺这一列时查账号的 SELECT 整条失败、池子直接空掉。
-		// 这句语法三种库通用，已有该列时报错忽略。
-		_, _ = conn.Exec(`ALTER TABLE accounts ADD COLUMN authuser INTEGER NOT NULL DEFAULT 0`)
+		migrateSQLiteSchema(conn)
+
 		db = conn
 		dbw = &dbx{conn}
-		logf("[db] opened dialect=%d driver=%s", curDialect, driver)
+		loadPersistedDowngrades()
+		logf("[db] opened sqlite path=%s", path)
 	})
 	return dbw
 }
@@ -186,6 +183,7 @@ func getDB() *dbx {
 type RequestRow struct {
 	ID            int64  `json:"id"`
 	TS            int64  `json:"ts"`
+	RequestID     string `json:"request_id"`
 	Model         string `json:"model"`
 	UpstreamModel string `json:"upstream_model"`
 	ProxyID       *int64 `json:"proxy_id"`
@@ -204,14 +202,66 @@ type RequestRow struct {
 	Stream        int    `json:"stream"`
 }
 
+// RequestRecord 是各协议入口记录请求元数据的统一入参（供 recordRequestWithID 使用；
+// prompt/response 正文绝不落库，仅在内存计算字符数与 token 数）。
+type RequestRecord struct {
+	Endpoint string
+	Model    string
+	Prompt   string
+	Response string
+	Result   *StreamResult
+	Status   int
+	Error    string
+	Stream   bool
+}
+
+func buildRequestRow(rec RequestRecord, requestID string) *RequestRow {
+	resp := stripDataURLs(rec.Response)
+	r := &RequestRow{
+		TS:            time.Now().Unix(),
+		RequestID:     strings.TrimSpace(requestID),
+		Model:         rec.Model,
+		Status:        rec.Status,
+		Error:         rec.Error,
+		PromptChars:   len(rec.Prompt),
+		ResponseChars: len(resp),
+		PromptTokens:  countTokens(rec.Prompt),
+		OutputTokens:  countTokens(resp),
+		Endpoint:      rec.Endpoint,
+	}
+	if rec.Stream {
+		r.Stream = 1
+	}
+	if res := rec.Result; res != nil {
+		r.UpstreamModel = res.UpstreamModel
+		r.TotalMs = res.TotalMs
+		r.TTFBMs = &res.TTFBMs
+		if res.ProxyID > 0 {
+			r.ProxyID = &res.ProxyID
+		}
+		r.ProxyName = res.ProxyName
+		if res.AccountID > 0 {
+			r.AccountID = &res.AccountID
+		}
+		r.AccountLabel = res.AccountLabel
+	}
+	return r
+}
+
+// recordRequestWithID 记录一条带 X-Request-ID 的请求元数据到 requests 表（异步写入）。
+func recordRequestWithID(rec RequestRecord, requestID string) {
+	r := buildRequestRow(rec, requestID)
+	go insertRequest(r)
+}
+
 func insertRequest(r *RequestRow) {
 	_, err := getDB().Exec(`INSERT INTO requests
-        (ts, model, upstream_model, proxy_id, proxy_name, account_id, account_label,
+        (ts, request_id, model, upstream_model, proxy_id, proxy_name, account_id, account_label,
          status, error, ttfb_ms, total_ms,
          prompt_chars, response_chars, prompt_tokens, output_tokens,
          endpoint, stream)
-        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-		r.TS, r.Model, r.UpstreamModel, r.ProxyID, r.ProxyName, r.AccountID, r.AccountLabel,
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		r.TS, r.RequestID, r.Model, r.UpstreamModel, r.ProxyID, r.ProxyName, r.AccountID, r.AccountLabel,
 		r.Status, r.Error, r.TTFBMs, r.TotalMs,
 		r.PromptChars, r.ResponseChars, r.PromptTokens, r.OutputTokens,
 		r.Endpoint, r.Stream)
@@ -246,26 +296,35 @@ func validSession(token string) bool {
 // KV helpers ─────────────────────────────────────────────────────────────────
 
 func kvGet(k string) string {
+	if dbw == nil {
+		getDB()
+	}
 	var v string
-	if err := getDB().QueryRow(`SELECT v FROM kv WHERE k=?`, k).Scan(&v); err != nil {
+	if err := dbw.QueryRow(`SELECT v FROM kv WHERE k=?`, k).Scan(&v); err != nil {
 		return ""
 	}
 	return v
 }
 
 func kvSet(k, v string) error {
-	_, err := getDB().Exec(upsert("kv", []string{"k", "v"}, []string{"k"}), k, v)
+	if dbw == nil {
+		getDB()
+	}
+	_, err := dbw.Exec(upsert("kv", []string{"k", "v"}, []string{"k"}), k, v)
+	return err
+}
+
+func kvDelete(k string) error {
+	if dbw == nil {
+		getDB()
+	}
+	_, err := dbw.Exec(`DELETE FROM kv WHERE k=?`, k)
 	return err
 }
 
 // dbPermHint 在数据库打不开时给出可操作的提示。
-//
-// 判据：容器镜像是 distroless + USER nonroot（uid 65532），而 bind mount 会用宿主
-// 目录的属主整个盖掉镜像里 /data 的属主。宿主上目录不存在时 Docker 自动建、属主是
-// root，于是容器里的 65532 写不进去 —— 实测这就是 `unable to open database file (14)`
-// 的成因（同一条命令只把属主 chown 成 65532 就能起来）。
 func dbPermHint(dir string) string {
-	uid := os.Getuid() // Windows 上返回 -1，那边不涉及这个问题
+	uid := os.Getuid()
 	return fmt.Sprintf(""+
 		"      当前进程 uid=%d，写不进目录 %s。\n"+
 		"      Docker 部署最常见的原因是 bind mount 的宿主目录属主是 root，\n"+

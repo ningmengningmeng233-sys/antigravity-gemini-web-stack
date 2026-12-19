@@ -13,6 +13,71 @@ import (
 
 const Version = "4.37.0"
 
+const headerRequestID = "X-Request-ID"
+
+type requestIDCtxKey struct{}
+
+// isValidRequestID 仅接受安全字符 ^[A-Za-z0-9._-]{1,64}$，防日志/响应头注入。
+func isValidRequestID(s string) bool {
+	if len(s) == 0 || len(s) > 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-'
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// sanitizeRequestID 校验入站 X-Request-ID；合法原样复用，否则生成 16 字节随机 hex（32 字符）。
+func sanitizeRequestID(raw string) string {
+	s := strings.TrimSpace(raw)
+	if isValidRequestID(s) {
+		return s
+	}
+	return randHex(32)
+}
+
+func requestIDFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	if v, ok := ctx.Value(requestIDCtxKey{}).(string); ok {
+		return v
+	}
+	return ""
+}
+
+// ensureRequestID 幂等地解析或生成 X-Request-ID，写入响应头并挂入 r.Context()。
+func ensureRequestID(w http.ResponseWriter, r *http.Request) (string, *http.Request) {
+	if r == nil {
+		rid := randHex(32)
+		if w != nil {
+			w.Header().Set(headerRequestID, rid)
+		}
+		return rid, nil
+	}
+	rid := requestIDFromContext(r.Context())
+	if rid == "" {
+		rid = sanitizeRequestID(r.Header.Get(headerRequestID))
+		r = r.WithContext(context.WithValue(r.Context(), requestIDCtxKey{}, rid))
+	}
+	if w != nil {
+		w.Header().Set(headerRequestID, rid)
+	}
+	return rid, r
+}
+
+func withRequestID(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		_, r = ensureRequestID(w, r)
+		next(w, r)
+	}
+}
+
 func writeJSON(w http.ResponseWriter, status int, data interface{}) {
 	body, _ := json.Marshal(data)
 	w.Header().Set("Content-Type", "application/json")
@@ -44,7 +109,8 @@ func handleRoot(w http.ResponseWriter, r *http.Request) {
 		"status":       "ok",
 		"version":      Version,
 		"models":       modelNames,
-		"capabilities": map[string]bool{"account_proxy_binding": true},
+		"capabilities": map[string]bool{"account_proxy_binding": true, "anthropic_messages": true},
+		"drift":        globalDrift.Snapshot(),
 	})
 }
 
@@ -156,8 +222,10 @@ func callGemini(ctx context.Context, prompt string, pc promptCtx, mc ModelConfig
 	if mc.Tool == toolCanvas {
 		doc := extractCanvasDoc(res.Raw)
 		if doc == "" {
+			globalDrift.RecordResponse(res.UpstreamModel, true, 0)
 			return "", nil, res, fmt.Errorf("canvas generation failed: no HTML document in response (raw %d bytes)", len(res.Raw))
 		}
+		globalDrift.RecordResponse(res.UpstreamModel, false, 0)
 		if text != "" && !strings.Contains(doc, text) {
 			return text + "\n\n" + doc, nil, res, nil // preamble + 文档
 		}
@@ -168,14 +236,17 @@ func callGemini(ctx context.Context, prompt string, pc promptCtx, mc ModelConfig
 		if err != nil {
 			return "", nil, res, err
 		}
+		globalDrift.RecordResponse(res.UpstreamModel, false, 0)
 		return text, nil, res, nil
 	}
 	// 文本模型被上游切去生图 / 音乐（#105）：产物照样附在正文后面。
 	if len(res.Artifacts) > 0 {
 		var toolCalls []ToolCall
+		var fenceDiags []toolFenceDiag
 		if len(tools) > 0 {
-			text, toolCalls = parseToolCalls(text)
+			text, toolCalls, fenceDiags = parseToolCallsDiag(text)
 		}
+		globalDrift.RecordResponse(res.UpstreamModel, false, len(fenceDiags))
 		return appendArtifactMarkdown(text, res.Artifacts), toolCalls, res, nil
 	}
 	if text == "" {
@@ -183,6 +254,7 @@ func callGemini(ctx context.Context, prompt string, pc promptCtx, mc ModelConfig
 		// 字节）。这种情况必须报错：以前会当成空回复返回 200 + content:null，
 		// 客户端看不出请求其实失败了。
 		// 注意不能用 BardErrorInfo 判错 —— 正常响应的结束帧里也带这个码。
+		globalDrift.RecordResponse(res.UpstreamModel, true, 0)
 		return "", nil, res, fmt.Errorf("upstream returned no content frame (raw %d bytes)", len(res.Raw))
 	}
 	var toolCalls []ToolCall
@@ -190,6 +262,7 @@ func callGemini(ctx context.Context, prompt string, pc promptCtx, mc ModelConfig
 	if len(tools) > 0 {
 		text, toolCalls, fenceDiags = parseToolCallsDiag(text)
 	}
+	globalDrift.RecordResponse(res.UpstreamModel, false, len(fenceDiags))
 	// 回复只有一个解析不了的 ```tool_call``` 围栏（JSON 写坏 / 没有工具名）时，
 	// parseToolCalls 剥掉围栏后正文为空、也没有调用。跟 callGeminiConv 一样报错，
 	// 不能回 200 + content:null 且不带 tool_calls —— 客户端看不出请求其实失败了。
@@ -225,40 +298,61 @@ func mediaReply(mc ModelConfig, text string, res *StreamResult) (string, error) 
 // Privacy: the prompt/response strings themselves are never persisted —
 // only their length, model name, latency, status, and proxy info.
 func recordRequest(endpoint, model, prompt, response string, res *StreamResult, status int, errStr string, stream bool) {
-	// 媒体产物是超长 base64，剥掉再算 token/长度：既不让它污染统计，也免得在请求线程里
-	// 对上百万字符跑 tiktoken 白白拖慢。
-	response = stripDataURLs(response)
-	r := &RequestRow{
-		TS:            time.Now().Unix(),
-		Model:         model,
-		Status:        status,
-		Error:         errStr,
-		PromptChars:   len(prompt),
-		ResponseChars: len(response),
-		PromptTokens:  countTokens(prompt),
-		OutputTokens:  countTokens(response),
-		Endpoint:      endpoint,
+	recordRequestWithReqID("", endpoint, model, prompt, response, res, status, errStr, stream)
+}
+
+// recordRequestFor 从 HTTP 请求上下文提取 X-Request-ID 并写入 requests 表。
+func recordRequestFor(r *http.Request, endpoint, model, prompt, response string, res *StreamResult, status int, errStr string, stream bool) {
+	reqID := ""
+	if r != nil {
+		reqID = requestIDFromContext(r.Context())
 	}
-	if stream {
-		r.Stream = 1
+	recordRequestWithReqID(reqID, endpoint, model, prompt, response, res, status, errStr, stream)
+}
+
+// persistRequestRow 是实际写库的挂钩（默认直接委托 WO-01 db.go 的 recordRequestWithID）。
+var persistRequestRow = func(rec RequestRecord, reqID string) {
+	recordRequestWithID(rec, reqID)
+}
+
+func recordRequestWithReqID(reqID, endpoint, model, prompt, response string, res *StreamResult, status int, errStr string, stream bool) {
+	persistRequestRow(RequestRecord{
+		Endpoint: endpoint,
+		Model:    model,
+		Prompt:   prompt,
+		Response: response,
+		Result:   res,
+		Status:   status,
+		Error:    errStr,
+		Stream:   stream,
+	}, reqID)
+}
+
+// runChatCall 与 runResponsesCall 便于黄金回放测试注入上游响应，生产直接调用 callGemini/callGeminiConv。
+var runChatCall = func(ctx context.Context, multiTurn bool, messages []map[string]interface{}, prompt string, pc promptCtx,
+	mc ModelConfig, tools []map[string]interface{}, toolChoice interface{}, images []pendingUpload,
+	onDelta, onReasoning func(string), scope string) (string, []ToolCall, *StreamResult, error) {
+	if multiTurn {
+		text, tcs, res, err := callGeminiConv(ctx, messages, mc, tools, toolChoice, onDelta, onReasoning, conversationOptions{requestScope: scope})
+		observeConvDrift(res, err)
+		return text, tcs, res, err
 	}
-	if res != nil {
-		r.UpstreamModel = res.UpstreamModel
-		r.TotalMs = res.TotalMs
-		r.TTFBMs = &res.TTFBMs
-		if res.ProxyID > 0 {
-			r.ProxyID = &res.ProxyID
-		}
-		r.ProxyName = res.ProxyName
-		if res.AccountID > 0 {
-			r.AccountID = &res.AccountID
-		}
-		r.AccountLabel = res.AccountLabel
+	return callGemini(ctx, prompt, pc, mc, tools, images, onDelta, onReasoning)
+}
+
+var runResponsesCall = func(ctx context.Context, multiTurn bool, messages []map[string]interface{}, prompt string, pc promptCtx,
+	mc ModelConfig, tools []map[string]interface{}, toolChoice interface{}, images []pendingUpload,
+	onDelta func(string), scope string) (string, []ToolCall, *StreamResult, error) {
+	if multiTurn {
+		text, tcs, res, err := callGeminiConv(ctx, messages, mc, tools, toolChoice, onDelta, nil, conversationOptions{requestScope: scope})
+		observeConvDrift(res, err)
+		return text, tcs, res, err
 	}
-	go insertRequest(r)
+	return callGemini(ctx, prompt, pc, mc, tools, images, onDelta, nil)
 }
 
 func handleChatCompletions(w http.ResponseWriter, r *http.Request) {
+	_, r = ensureRequestID(w, r)
 	body, status, err := readAPIBody(w, r)
 	if err != nil {
 		writeJSON(w, status, map[string]interface{}{"error": map[string]string{"message": err.Error()}})
@@ -302,6 +396,9 @@ func handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 			"message": err.Error(), "type": "invalid_request_error"}})
 		return
 	}
+
+	// Go 原生只读白名单上下文预算裁剪（带 X-Relay-Budget-Applied: 1 时自动跳过）
+	messages, _ = applyNativeContextBudget(r, messages, tools)
 
 	// 图片先解出来带着，真正上传要等挑完账号和出口（见 streamGenerate）。
 	images, err := collectImagesCtx(r.Context(), messages, "")
@@ -352,12 +449,9 @@ func handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	var text string
 	var toolCalls []ToolCall
 	var res *StreamResult
-	if rtCfg().MultiTurn && len(images) == 0 && modelCfg.Tool == 0 {
-		// 多轮：按历史前缀识别续接，命中就只发新消息、历史留服务端。带 tools 也走这条。
-		text, toolCalls, res, err = callGeminiConv(r.Context(), messages, modelCfg, tools, req["tool_choice"], onDelta, onReasoning, conversationOptions{requestScope: conversationRequestScope(r, getStr(req, "prompt_cache_key"), getStr(req, "user"))})
-	} else {
-		text, toolCalls, res, err = callGemini(r.Context(), prompt, pc, modelCfg, tools, images, onDelta, onReasoning)
-	}
+	multiTurn := rtCfg().MultiTurn && len(images) == 0 && modelCfg.Tool == 0
+	scope := conversationRequestScope(r, getStr(req, "prompt_cache_key"), getStr(req, "user"))
+	text, toolCalls, res, err = runChatCall(r.Context(), multiTurn, messages, prompt, pc, modelCfg, tools, req["tool_choice"], images, onDelta, onReasoning, scope)
 	ka.Stop() // 之后的收尾回到单 goroutine 写；Started() 也要在保活停下后再看
 	if err != nil {
 		if clientGone(r, "chat.completions", modelName, prompt, res, stream) {
@@ -368,7 +462,7 @@ func handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		if downgraded {
 			status = 429
 		}
-		recordRequest("chat.completions", modelName, prompt, "", res, status, err.Error(), stream)
+		recordRequestFor(r, "chat.completions", modelName, prompt, "", res, status, err.Error(), stream)
 		if sse != nil && sse.Started() {
 			sse.Fail(err) // 已经开流，HTTP 状态码改不了了
 			return
@@ -414,7 +508,7 @@ func handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		finish = "tool_calls"
 	}
 
-	recordRequest("chat.completions", modelName, prompt, text, res, 200, "", stream)
+	recordRequestFor(r, "chat.completions", modelName, prompt, text, res, 200, "", stream)
 	if stream {
 		var usage map[string]int
 		if includeUsage {
@@ -464,7 +558,7 @@ func clientGone(r *http.Request, endpoint, model, prompt string, res *StreamResu
 	if r.Context().Err() == nil {
 		return false
 	}
-	recordRequest(endpoint, model, prompt, "", res, statusClientClosed, "client disconnected", stream)
+	recordRequestFor(r, endpoint, model, prompt, "", res, statusClientClosed, "client disconnected", stream)
 	return true
 }
 
@@ -517,6 +611,7 @@ func remainingOf(full, emitted string) string {
 
 // handleResponses implements OpenAI's /v1/responses (Codex CLI format).
 func handleResponses(w http.ResponseWriter, r *http.Request) {
+	_, r = ensureRequestID(w, r)
 	body, status, err := readAPIBody(w, r)
 	if err != nil {
 		writeJSON(w, status, map[string]interface{}{"error": map[string]string{"message": err.Error()}})
@@ -570,6 +665,9 @@ func handleResponses(w http.ResponseWriter, r *http.Request) {
 			"message": err.Error(), "type": "invalid_request_error"}})
 		return
 	}
+
+	// Go 原生只读白名单上下文预算裁剪（带 X-Relay-Budget-Applied: 1 时自动跳过）
+	messages, _ = applyNativeContextBudget(r, messages, tools)
 
 	images, err := collectImagesCtx(r.Context(), messages, "")
 	if err != nil {
@@ -686,11 +784,9 @@ func handleResponses(w http.ResponseWriter, r *http.Request) {
 	var text string
 	var toolCalls []ToolCall
 	var res *StreamResult
-	if rtCfg().MultiTurn && len(images) == 0 && modelCfg.Tool == 0 {
-		text, toolCalls, res, err = callGeminiConv(r.Context(), messages, modelCfg, tools, req["tool_choice"], onDelta, nil, conversationOptions{requestScope: conversationRequestScope(r, getStr(req, "prompt_cache_key"), getStr(req, "user"))})
-	} else {
-		text, toolCalls, res, err = callGemini(r.Context(), prompt, pc, modelCfg, tools, images, onDelta, nil)
-	}
+	multiTurn := rtCfg().MultiTurn && len(images) == 0 && modelCfg.Tool == 0
+	scope := conversationRequestScope(r, getStr(req, "prompt_cache_key"), getStr(req, "user"))
+	text, toolCalls, res, err = runResponsesCall(r.Context(), multiTurn, messages, prompt, pc, modelCfg, tools, req["tool_choice"], images, onDelta, scope)
 	ka.Stop()
 	if err != nil {
 		if clientGone(r, "responses", modelName, prompt, res, stream) {
@@ -701,7 +797,7 @@ func handleResponses(w http.ResponseWriter, r *http.Request) {
 		if downgraded {
 			status = 429
 		}
-		recordRequest("responses", modelName, prompt, "", res, status, err.Error(), stream)
+		recordRequestFor(r, "responses", modelName, prompt, "", res, status, err.Error(), stream)
 		if stream {
 			errObj := map[string]string{"message": err.Error()}
 			if downgraded {
@@ -768,7 +864,7 @@ func handleResponses(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 
-	recordRequest("responses", modelName, prompt, text, res, 200, "", stream)
+	recordRequestFor(r, "responses", modelName, prompt, text, res, 200, "", stream)
 	if stream {
 		// 补上闸门扣住、或前缀 diff 跳过的尾巴，再发终态事件。
 		if rest := remainingOf(text, sentText(res, gate)); rest != "" {

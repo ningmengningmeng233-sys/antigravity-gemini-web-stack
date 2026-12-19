@@ -143,6 +143,10 @@ async function syncOnce(reason = "手动", opts = {}) {
       };
       if (stored?.lastResult?.warning) skippedResult.warning = stored.lastResult.warning;
       if (stored?.lastResult?.refreshTargets) skippedResult.refreshTargets = stored.lastResult.refreshTargets;
+      if (stored?.lastResult?.sessionOwner) skippedResult.sessionOwner = stored.lastResult.sessionOwner;
+      if (Number.isFinite(stored?.lastResult?.leaseMinutes) && stored.lastResult.leaseMinutes > 0) {
+        skippedResult.leaseMinutes = stored.lastResult.leaseMinutes;
+      }
       await api.storage.local.set({ lastResult: skippedResult });
       return skippedResult;
     }
@@ -167,6 +171,17 @@ async function syncOnce(reason = "手动", opts = {}) {
         }
         item.ok = true;
         item.message = data.message || data.action || "已同步";
+        const sessionOwner = typeof data.session_owner === "string" ? data.session_owner.trim() : "";
+        const leaseMinutes =
+          Number.isFinite(Number(data.lease_minutes)) && Number(data.lease_minutes) > 0
+            ? Math.floor(Number(data.lease_minutes))
+            : 0;
+        if (sessionOwner) {
+          item.sessionOwner = sessionOwner;
+        }
+        if (leaseMinutes > 0) {
+          item.leaseMinutes = leaseMinutes;
+        }
         if (missingOSID) {
           item.missingOSID = true;
           item.needsRefresh = true;
@@ -186,6 +201,17 @@ async function syncOnce(reason = "手动", opts = {}) {
     }
 
     const allOk = result.items.length > 0 && result.items.every((i) => i.ok);
+    const leaseItems = result.items.filter((i) => i.ok && i.sessionOwner === "browser_lease");
+    if (leaseItems.length > 0) {
+      result.sessionOwner = "browser_lease";
+      const minLease = leaseItems
+        .map((i) => Number(i.leaseMinutes) || 0)
+        .filter((v) => v > 0)
+        .reduce((acc, v) => (acc === 0 ? v : Math.min(acc, v)), 0);
+      if (minLease > 0) {
+        result.leaseMinutes = minLease;
+      }
+    }
     if (missingOSID) {
       const targets = buildRefreshTargets(cfg.accounts);
       result.missingOSID = true;

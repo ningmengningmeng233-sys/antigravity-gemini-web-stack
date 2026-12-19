@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"math"
 	"net/http"
 	"sort"
 	"strconv"
@@ -297,9 +296,7 @@ func writeGeminiError(w http.ResponseWriter, code int, msg string) {
 func writeGeminiCallError(w http.ResponseWriter, err error) {
 	switch e := err.(type) {
 	case *ModelDowngradedError:
-		if e.RetryAfter > 0 {
-			w.Header().Set("Retry-After", strconv.Itoa(int(math.Ceil(e.RetryAfter.Seconds()))))
-		}
+		w.Header().Set("Retry-After", strconv.Itoa(retryAfterSecondsForModelDowngrade(e)))
 		writeGeminiError(w, 429, e.Error())
 	case *PromptTooLongError:
 		writeGeminiError(w, 400, e.Error())
@@ -323,6 +320,7 @@ func geminiModelInfo(name string, c ModelConfig) map[string]interface{} {
 
 // handleGeminiModels: GET /v1beta/models，跟 /v1/models 同一份清单。
 func handleGeminiModels(w http.ResponseWriter, r *http.Request) {
+	_, r = ensureRequestID(w, r)
 	if r.Method == "OPTIONS" {
 		handleOptions(w, r)
 		return
@@ -358,6 +356,7 @@ func handleV1GeminiAction(w http.ResponseWriter, r *http.Request) {
 
 // handleGeminiModelItem 分发 /v1beta/models/{model}[:action]（以及 /v1/models/{model}:action）。
 func handleGeminiModelItem(w http.ResponseWriter, r *http.Request) {
+	_, r = ensureRequestID(w, r)
 	if r.Method == "OPTIONS" {
 		handleOptions(w, r)
 		return
@@ -520,6 +519,8 @@ func prepareGemini(w http.ResponseWriter, r *http.Request, model string) (*gemin
 		writeGeminiError(w, 400, err.Error())
 		return nil, false
 	}
+	// Go 原生只读白名单上下文预算裁剪（带 X-Relay-Budget-Applied: 1 时自动跳过）
+	messages, _ = applyNativeContextBudget(r, messages, tools)
 	images, err := collectImagesCtx(r.Context(), messages, "")
 	if err != nil {
 		if clientGone(r, "gemini.prepare", modelName, "", nil, false) {
@@ -541,8 +542,10 @@ func prepareGemini(w http.ResponseWriter, r *http.Request, model string) (*gemin
 // run 调上游；多轮开关的分流跟 /v1/chat/completions 一致。
 func (g *geminiCall) run(onDelta, onReasoning func(string)) (string, []ToolCall, *StreamResult, error) {
 	if rtCfg().MultiTurn && len(g.images) == 0 && g.modelCfg.Tool == 0 {
-		return callGeminiConv(g.ctx, g.messages, g.modelCfg, g.tools, g.toolChoice, onDelta, onReasoning,
+		text, calls, res, err := callGeminiConv(g.ctx, g.messages, g.modelCfg, g.tools, g.toolChoice, onDelta, onReasoning,
 			conversationOptions{requestScope: g.requestScope, normalizeToolIDs: true})
+		observeConvDrift(res, err)
+		return text, calls, res, err
 	}
 	return callGemini(g.ctx, g.prompt, g.pc, g.modelCfg, g.tools, g.images, onDelta, onReasoning)
 }
@@ -553,6 +556,7 @@ var runGeminiCall = func(g *geminiCall, onDelta, onReasoning func(string)) (stri
 }
 
 func handleGenerateContent(w http.ResponseWriter, r *http.Request, model string) {
+	_, r = ensureRequestID(w, r)
 	g, ok := prepareGemini(w, r, model)
 	if !ok {
 		return
@@ -566,11 +570,11 @@ func handleGenerateContent(w http.ResponseWriter, r *http.Request, model string)
 		if _, ok := err.(*ModelDowngradedError); ok {
 			status = 429
 		}
-		recordRequest("gemini.generateContent", g.modelName, g.prompt, "", res, status, err.Error(), false)
+		recordRequestFor(r, "gemini.generateContent", g.modelName, g.prompt, "", res, status, err.Error(), false)
 		writeGeminiCallError(w, err)
 		return
 	}
-	recordRequest("gemini.generateContent", g.modelName, g.prompt, text, res, 200, "", false)
+	recordRequestFor(r, "gemini.generateContent", g.modelName, g.prompt, text, res, 200, "", false)
 
 	t := newGeminiTurn(text, calls, res)
 	var parts []interface{}
@@ -681,6 +685,7 @@ func (s *geminiStream) end() {
 }
 
 func handleStreamGenerateContent(w http.ResponseWriter, r *http.Request, model string) {
+	_, r = ensureRequestID(w, r)
 	g, ok := prepareGemini(w, r, model)
 	if !ok {
 		return
@@ -714,7 +719,7 @@ func handleStreamGenerateContent(w http.ResponseWriter, r *http.Request, model s
 		if _, ok := err.(*ModelDowngradedError); ok {
 			status = 429
 		}
-		recordRequest("gemini.streamGenerateContent", g.modelName, g.prompt, "", res, status, err.Error(), true)
+		recordRequestFor(r, "gemini.streamGenerateContent", g.modelName, g.prompt, "", res, status, err.Error(), true)
 		if st.Started() {
 			st.fail(err)
 			return
@@ -722,7 +727,7 @@ func handleStreamGenerateContent(w http.ResponseWriter, r *http.Request, model s
 		writeGeminiCallError(w, err)
 		return
 	}
-	recordRequest("gemini.streamGenerateContent", g.modelName, g.prompt, text, res, 200, "", true)
+	recordRequestFor(r, "gemini.streamGenerateContent", g.modelName, g.prompt, text, res, 200, "", true)
 
 	t := newGeminiTurn(text, calls, res)
 	// 补发真流式没推到的尾巴：思考在前、正文在后，保持「先思考后回答」的顺序。

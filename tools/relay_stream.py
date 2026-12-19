@@ -39,7 +39,10 @@ from relay_transport import (
     is_retryable_sse_error,
 )
 
+DEFAULT_MANDATORY_SSE_MAX_BUFFER_BYTES = 2 * 1024 * 1024
+
 __all__ = [
+    "DEFAULT_MANDATORY_SSE_MAX_BUFFER_BYTES",
     "_build_stream_obs_from_parser",
     "_clone_observe_guard_ctx",
     "_load_sibling_module",
@@ -73,6 +76,10 @@ def stream_mandatory_sse_sync(
 ) -> None:
     """Bounded synchronous pre-commit contract check for required/named when reader pool is unavailable."""
     guard_cfg = guard_mod.GuardConfig(guard_mode="observe", anchor=config.anchor)
+    max_buf_bytes = max(
+        1024,
+        int(getattr(config, "mandatory_sse_max_buffer_bytes", DEFAULT_MANDATORY_SSE_MAX_BUFFER_BYTES)),
+    )
     parser = guard_mod.IncrementalSSEParser(max_calls=guard_cfg.max_tool_calls, max_args_bytes=guard_cfg.max_tool_args_bytes)
     buffered: list[bytes] = []
     buffered_bytes = 0
@@ -88,6 +95,9 @@ def stream_mandatory_sse_sync(
                 if not ch:
                     break
                 now_c = handler.monotonic_fn()
+                if buffered_bytes + len(ch) > max_buf_bytes:
+                    overflowed = True
+                    break
                 buffered.append(ch)
                 buffered_bytes += len(ch)
                 fl = parser.feed(ch)
@@ -97,18 +107,45 @@ def stream_mandatory_sse_sync(
                     t_first_content = now_c
                 if parser.saw_done or parser.saw_error_frame:
                     break
-                if buffered_bytes >= guard_cfg.max_tool_args_bytes:
-                    overflowed = True
-                    break
         except (OSError, http.client.HTTPException):
             read_err = True
         parser.finalize()
 
-    obs = (
-        guard_mod.StreamObservation(kind="unexpected_eof", http_status=200, complete=False, committed=False)
-        if (read_err or overflowed)
-        else _build_stream_obs_from_parser(guard_mod, parser)
-    )
+    if overflowed or read_err:
+        err_code = "stream_buffer_overflow" if overflowed else "upstream_read_error"
+        err_msg = (
+            f"Upstream SSE stream exceeded buffer limit ({max_buf_bytes} bytes); aborted without truncating response."
+            if overflowed
+            else "Upstream SSE stream read error before response headers were committed."
+        )
+        features["guard_telemetry"] = {
+            "guard_mode": config.guard_mode, "guard_checked": True, "guard_signal": guard_mod.SIG_NONE,
+            "guard_eligible": False, "guard_action": err_code, "guard_recovery_ok": None,
+            "guard_hold_ms": 0.0, "guard_window_expired": True, "guard_reader_leaked": False,
+        }
+        ledger.stop_retries(err_code)
+        cancelled = handler._send_json_error(
+            502,
+            {"error": {"type": "upstream_stream_error", "code": err_code, "message": err_msg}},
+        )
+        ledger.mark_committed()
+        if cancelled:
+            ledger.mark_cancelled()
+        t_end = handler.monotonic_fn()
+        _obs(
+            handler, config, rid=rid, attempt=ledger.attempts_issued, final=True, route_path=route_path,
+            features=features, preprocess_ms=preprocess_ms,
+            ttfb_sec=(t_first_event - t_up_start) if t_first_event is not None else None,
+            first_content_sec=(t_first_content - t_up_start) if t_first_content is not None else None,
+            first_emit_sec=t_end - t_req_start,
+            total_sec=t_end - t_req_start, cancelled=cancelled, status=502,
+            retry_reason=retry_reason,
+            result_class="cancelled" if cancelled else "incomplete_stream",
+            committed=ledger.committed, stop_reason=err_code,
+        )
+        return
+
+    obs = _build_stream_obs_from_parser(guard_mod, parser)
     decision = guard_mod.decide_guard_action(_clone_observe_guard_ctx(guard_mod, guard_ctx), obs, guard_cfg)
     features["guard_telemetry"] = {
         "guard_mode": config.guard_mode, "guard_checked": True, "guard_signal": decision.signal,
@@ -124,6 +161,35 @@ def stream_mandatory_sse_sync(
             code=decision.contract_error or decision.reason,
         )
         return
+    if decision.action == "stream_error":
+        stop_code = decision.reason or "incomplete_stream"
+        ledger.stop_retries(stop_code)
+        cancelled = handler._send_json_error(
+            502,
+            {
+                "error": {
+                    "type": "upstream_stream_error",
+                    "code": "incomplete_stream",
+                    "message": "Upstream SSE stream ended prematurely before completion.",
+                }
+            },
+        )
+        ledger.mark_committed()
+        if cancelled:
+            ledger.mark_cancelled()
+        t_end = handler.monotonic_fn()
+        _obs(
+            handler, config, rid=rid, attempt=ledger.attempts_issued, final=True, route_path=route_path,
+            features=features, preprocess_ms=preprocess_ms,
+            ttfb_sec=(t_first_event - t_up_start) if t_first_event is not None else None,
+            first_content_sec=(t_first_content - t_up_start) if t_first_content is not None else None,
+            first_emit_sec=t_end - t_req_start,
+            total_sec=t_end - t_req_start, cancelled=cancelled, status=502,
+            retry_reason=retry_reason,
+            result_class="cancelled" if cancelled else "incomplete_stream",
+            committed=ledger.committed, stop_reason=stop_code,
+        )
+        return
     if decision.action == "preserve":
         handler._get_state().inc_guard_preserved()
     cancelled = handler._send_sse_headers(status, resp_headers)
@@ -133,6 +199,17 @@ def stream_mandatory_sse_sync(
         cancelled, t_first_emit = _write_chunks_through_cite(handler, buffered, make_cite_pipeline(config))
         if cancelled:
             ledger.mark_cancelled()
+    incomplete = (not cancelled) and (status == 200) and (not parser.is_clean_complete)
+    final_rc = (
+        "cancelled"
+        if cancelled
+        else (
+            "incomplete_stream"
+            if incomplete
+            else ("guard_preserved" if decision.action == "preserve" else _classify_http_status(status))
+        )
+    )
+    final_stop = ledger.terminal_stop_reason or ("missing_done_marker" if incomplete else None)
     _obs(
         handler, config, rid=rid, attempt=ledger.attempts_issued, final=True, route_path=route_path,
         features=features, preprocess_ms=preprocess_ms,
@@ -141,8 +218,8 @@ def stream_mandatory_sse_sync(
         first_emit_sec=(t_first_emit - t_req_start) if t_first_emit is not None else None,
         total_sec=handler.monotonic_fn() - t_req_start, cancelled=cancelled, status=status,
         retry_reason=retry_reason,
-        result_class="cancelled" if cancelled else ("guard_preserved" if decision.action == "preserve" else _classify_http_status(status)),
-        committed=ledger.committed, stop_reason=ledger.terminal_stop_reason,
+        result_class=final_rc,
+        committed=ledger.committed, stop_reason=final_stop,
     )
 
 
@@ -190,6 +267,11 @@ def _run_guard_stream_correction(
         corr_headers = corr_resp.headers
         if corr_status == 200 and "text/event-stream" in (corr_headers.get("Content-Type") or "").lower():
             raw_corr_chunks: list[bytes] = []
+            corr_bytes = 0
+            max_corr_bytes = max(
+                1024,
+                int(getattr(config, "mandatory_sse_max_buffer_bytes", DEFAULT_MANDATORY_SSE_MAX_BUFFER_BYTES)),
+            )
             corr_parser = guard_mod.IncrementalSSEParser()
             t_corr_ev = t_corr_ct = None
             try:
@@ -200,7 +282,11 @@ def _run_guard_stream_correction(
                         if not ch:
                             break
                         now_c = handler.monotonic_fn()
+                        if corr_bytes + len(ch) > max_corr_bytes:
+                            raw_corr_chunks = []
+                            break
                         raw_corr_chunks.append(ch)
+                        corr_bytes += len(ch)
                         fl = corr_parser.feed(ch)
                         if fl["first_event"] and t_corr_ev is None:
                             t_corr_ev = now_c
@@ -490,7 +576,8 @@ def stream_response(
     make_cite_pipeline, filter_nonstream_body,
 ) -> None:
     if ledger is None:
-        ledger = RequestAttemptLedger(rid=rid, max_relay_attempts=2, attempts_issued=1)
+        max_att = max(1, min(2, int(getattr(config, "max_relay_attempts", 2)))) if config is not None else 2
+        ledger = RequestAttemptLedger(rid=rid, max_relay_attempts=max_att, attempts_issued=1)
     feats = features if features is not None else extract_sanitized_request_features(route_path, request_body)
     req_t0 = t_req_start if t_req_start is not None else handler.monotonic_fn()
     up_t0 = t_up_start if t_up_start is not None else req_t0
@@ -597,10 +684,14 @@ def stream_response(
     )
     with upstream_resp:
         try:
+            eff_rid = rid or getattr(handler, "_current_rid", "")
             handler.send_response(status)
             for name, value in upstream_resp.headers.items():
-                if name.lower() not in HOP_BY_HOP:
+                low = name.lower()
+                if low not in HOP_BY_HOP and not (eff_rid and low == "x-request-id"):
                     handler.send_header(name, value)
+            if eff_rid:
+                handler.send_header("X-Request-ID", eff_rid)
             handler.send_header("Connection", "close")
             handler.end_headers()
             ledger.mark_committed()

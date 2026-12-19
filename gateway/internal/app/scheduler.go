@@ -1,9 +1,57 @@
 package app
 
 import (
+	"math"
+	"math/rand/v2"
 	"sort"
 	"time"
 )
+
+const (
+	// rotateIntervalJitterRatio 为定时保活周期施加 ±30% 随机抖动，消除固定周期并发指纹。
+	rotateIntervalJitterRatio = 0.30
+	// 同一轮多账号保活之间的随机错峰间隔范围。
+	minRotateAccountStagger = 500 * time.Millisecond
+	maxRotateAccountStagger = 3500 * time.Millisecond
+)
+
+var (
+	// rotateRandFloat64 返回 [0.0, 1.0) 均匀随机数，测试可注入确定性序列验证 ±30% 抖动与错峰。
+	rotateRandFloat64 = rand.Float64
+	// rotateSleepFn 执行账号间错峰等待，测试可替换为无阻塞记录函数。
+	rotateSleepFn = time.Sleep
+)
+
+// jitterRotateInterval 对基准保活间隔施加 ±30% 随机抖动（输出范围 [0.70*base, 1.30*base]）。
+func jitterRotateInterval(base time.Duration) time.Duration {
+	if base <= 0 {
+		base = defaultRotateInterval
+	}
+	u := rotateRandFloat64()
+	if u < 0 {
+		u = 0
+	} else if u > 1 {
+		u = 1
+	}
+	factor := 1.0 + (2.0*u-1.0)*rotateIntervalJitterRatio
+	d := time.Duration(math.Round(float64(base) * factor))
+	if d < time.Second {
+		d = time.Second
+	}
+	return d
+}
+
+// nextRotateAccountStagger 计算同一轮保活中相邻启用账号之间的随机错峰延迟。
+func nextRotateAccountStagger() time.Duration {
+	u := rotateRandFloat64()
+	if u < 0 {
+		u = 0
+	} else if u > 1 {
+		u = 1
+	}
+	span := maxRotateAccountStagger - minRotateAccountStagger
+	return minRotateAccountStagger + time.Duration(float64(span)*u)
+}
 
 // startScheduler kicks off background loops:
 //  1. hourly aggregation: rolls up requests in the previous closed hour bucket
@@ -24,8 +72,8 @@ func startScheduler() {
 		// 多轮会话过期清理（#128）：开着自动删会话时顺带删掉网页上那条。
 		convSweepTick := time.NewTicker(time.Minute)
 		// 会话保活：启动后先尽快刷一次 1PSIDTS（导入的票可能已经快到期），
-		// 之后按服务端在轮转页里指定的间隔走（实测 600 秒）。
-		rotate := time.NewTimer(firstRotateDelay)
+		// 之后按服务端在轮转页里指定的间隔施加 ±30% 随机抖动错峰执行。
+		rotate := time.NewTimer(jitterRotateInterval(firstRotateDelay))
 		defer hourly.Stop()
 		defer daily.Stop()
 		defer retention.Stop()
@@ -46,7 +94,7 @@ func startScheduler() {
 			case <-convSweepTick.C:
 				convSweep()
 			case <-rotate.C:
-				rotate.Reset(rotateAllAccounts())
+				rotate.Reset(jitterRotateInterval(rotateAllAccounts()))
 			}
 		}
 	}()

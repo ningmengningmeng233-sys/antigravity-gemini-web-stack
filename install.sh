@@ -4,23 +4,25 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="${SCRIPT_DIR}"
 
-VERSION="v3.2.0"
+VERSION="v4.0.0"
 REPO="ningmengningmeng233-sys/antigravity-gemini-web-stack"
 FROM_SOURCE=0
 FORCE_DOWNLOAD=0
 NO_LAB=0
 SKIP_START=0
+GATEWAY_ONLY=0
 PROXY_URL=""
 
 usage() {
   cat <<'EOF'
-Antigravity x Gemini Web Stack (v3.2.0) macOS / Linux 一键安装向导
+Antigravity x Gemini Web Stack (v4.0.0) macOS / Linux 一键安装向导
 
 用法: ./install.sh [选项]
 
 选项:
-  --version <tag>       指定下载的 GitHub Release 版本（默认: v3.2.0）
+  --version <tag>       指定下载的 GitHub Release 版本（默认: v4.0.0）
   --repo <owner/repo>   指定 GitHub 仓库（默认: ningmengningmeng233-sys/antigravity-gemini-web-stack）
+  --gateway-only        纯 Go 单二进制极简模式（零 Python / 零 Node 依赖，仅启动 8083 提供四大协议）
   --from-source         从 gateway/ 本地源码编译网关（即使本地已存在二进制也会强制重编）
   --force               强制重新下载并覆盖本地已存在的 gemini-web2api-go 二进制
   --no-lab              跳过 Antigravity Lab 自动配置（纯无头/服务器模式）
@@ -39,6 +41,11 @@ while [[ $# -gt 0 ]]; do
     --repo)
       REPO="${2:?缺少 --repo 参数}"
       shift 2
+      ;;
+    --gateway-only)
+      GATEWAY_ONLY=1
+      NO_LAB=1
+      shift
       ;;
     --from-source)
       FROM_SOURCE=1
@@ -97,9 +104,33 @@ compute_sha256() {
     sha256sum "${file_path}" | awk '{print $1}'
   elif command -v shasum >/dev/null 2>&1; then
     shasum -a 256 "${file_path}" | awk '{print $1}'
-  else
+  elif command -v openssl >/dev/null 2>&1; then
+    openssl dgst -sha256 "${file_path}" | awk '{print $NF}'
+  elif [[ -n "${PY_BIN:-}" ]]; then
     "${PY_BIN}" -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "${file_path}"
+  else
+    echo "[错误] 未找到 sha256sum / shasum / openssl，无法校验 SHA-256。" >&2
+    return 1
   fi
+}
+
+gen_random_hex() {
+  local n_bytes="${1:-16}"
+  local out=""
+  if command -v openssl >/dev/null 2>&1; then
+    out="$(openssl rand -hex "${n_bytes}" 2>/dev/null || true)"
+  fi
+  if [[ -z "${out}" ]] && [[ -r /dev/urandom ]]; then
+    out="$(od -An -tx1 -N "${n_bytes}" /dev/urandom | tr -d ' \n\r\t')"
+  fi
+  if [[ -z "${out}" ]] && [[ -n "${PY_BIN:-}" ]]; then
+    out="$("${PY_BIN}" -c 'import secrets,sys; print(secrets.token_hex(int(sys.argv[1])))' "${n_bytes}")"
+  fi
+  if [[ -z "${out}" ]]; then
+    echo "[错误] 无法生成随机密钥（缺少 openssl 或 /dev/urandom）。" >&2
+    return 1
+  fi
+  printf '%s\n' "${out}"
 }
 
 detect_proxy() {
@@ -114,7 +145,8 @@ detect_proxy() {
       return 0
     fi
   done
-  "${PY_BIN}" - <<'PY'
+  if [[ -n "${PY_BIN:-}" ]]; then
+    "${PY_BIN}" - <<'PY'
 import socket
 for port in (7897, 7890, 10809, 10808):
     try:
@@ -124,6 +156,16 @@ for port in (7897, 7890, 10809, 10808):
     except OSError:
         pass
 PY
+    return 0
+  fi
+  if command -v nc >/dev/null 2>&1; then
+    for port in 7897 7890 10809 10808; do
+      if nc -z -w1 127.0.0.1 "${port}" >/dev/null 2>&1; then
+        printf 'http://127.0.0.1:%s\n' "${port}"
+        return 0
+      fi
+    done
+  fi
 }
 
 download_file() {
@@ -148,38 +190,74 @@ download_file() {
   fi
 }
 
+probe_gateway_ready() {
+  local port="$1"
+  local key="$2"
+  local url="http://127.0.0.1:${port}/v1/models"
+  if command -v curl >/dev/null 2>&1; then
+    local code
+    code="$(curl -sS --noproxy '*' --max-time 2 -o /dev/null -w '%{http_code}' -H "Authorization: Bearer ${key}" "${url}" || true)"
+    [[ "${code}" == "200" ]]
+    return $?
+  fi
+  if command -v wget >/dev/null 2>&1; then
+    wget -q --no-proxy --timeout=2 --header="Authorization: Bearer ${key}" -O /dev/null "${url}"
+    return $?
+  fi
+  if command -v nc >/dev/null 2>&1; then
+    nc -z -w1 127.0.0.1 "${port}" >/dev/null 2>&1
+    return $?
+  fi
+  return 1
+}
+
 echo "=========================================================="
 echo "  Antigravity x Gemini Web Stack (${VERSION}) 一键安装向导"
 echo "  安装目录: ${REPO_ROOT}"
+if [[ "${GATEWAY_ONLY}" -eq 1 ]]; then
+  echo "  安装模式: 纯 Go 单二进制 (--gateway-only)"
+fi
 echo "=========================================================="
 
-# 1. Check Python 3.10+ & optional Node.js
-step "1/6 检查运行环境 (Python 3.10+ / Node.js 20+)"
-PY_BIN="$(find_python)" || {
-  echo "[错误] 未检测到 Python 3。请先安装 Python 3.10+ 后重试。" >&2
-  exit 1
-}
-PY_VER="$("${PY_BIN}" -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"); raise SystemExit(0 if sys.version_info >= (3, 10) else 1)')" || {
-  echo "[错误] 检测到 Python 版本低于 3.10，请升级到 Python 3.10 或更高版本。" >&2
-  exit 1
-}
-echo "  [OK] Python ${PY_VER} (${PY_BIN})"
-
-if command -v node >/dev/null 2>&1; then
-  echo "  [OK] Node.js $(node -v) (支持 Antigravity 侧栏「网页额度监控」插件)"
+PY_BIN=""
+if [[ "${GATEWAY_ONLY}" -eq 1 ]]; then
+  step "1/4 检查运行环境 (纯 Go 单二进制模式：零 Python / 零 Node 依赖)"
+  PY_BIN="$(find_python || true)"
+  echo "  [OK] 已启用 --gateway-only：跳过 Python / Node.js / Antigravity Lab 依赖检查"
 else
-  echo "  [提示] 未检测到 Node.js：核心 8083/8084 网关完全不受影响；如需使用侧栏额度监控插件，请安装 Node.js 22+。"
+  # 1. Check Python 3.10+ & optional Node.js
+  step "1/6 检查运行环境 (Python 3.10+ / Node.js 20+)"
+  PY_BIN="$(find_python)" || {
+    echo "[错误] 未检测到 Python 3。请先安装 Python 3.10+ 后重试（或加 --gateway-only 使用纯 Go 极简模式）。" >&2
+    exit 1
+  }
+  PY_VER="$("${PY_BIN}" -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"); raise SystemExit(0 if sys.version_info >= (3, 10) else 1)')" || {
+    echo "[错误] 检测到 Python 版本低于 3.10，请升级到 Python 3.10 或更高版本。" >&2
+    exit 1
+  }
+  echo "  [OK] Python ${PY_VER} (${PY_BIN})"
+
+  if command -v node >/dev/null 2>&1; then
+    echo "  [OK] Node.js $(node -v) (支持 Antigravity 侧栏「网页额度监控」插件)"
+  else
+    echo "  [提示] 未检测到 Node.js：核心 8083/8084 网关完全不受影响；如需使用侧栏额度监控插件，请安装 Node.js 22+。"
+  fi
 fi
 
 # 2. Detect platform & prepare gateway binary
-step "2/6 准备网页版核心网关 (gemini-web2api-go)"
+if [[ "${GATEWAY_ONLY}" -eq 1 ]]; then
+  step "2/4 准备纯 Go 核心网关 (gemini-web2api-go)"
+else
+  step "2/6 准备网页版核心网关 (gemini-web2api-go)"
+fi
+
 UNAME_S="$(uname -s)"
 UNAME_M="$(uname -m)"
 case "${UNAME_S}" in
   Linux) OS_NAME="linux" ;;
   Darwin) OS_NAME="darwin" ;;
   *)
-    echo "[错误] install.sh 仅适用于 macOS / Linux（当前: ${UNAME_S}）；Windows 请运行 install.cmd。" >&2
+    echo "[错误] install.sh 仅适用于 macOS / Linux（当前: ${UNAME_S}）；Windows 请运行 install.cmd 或 scripts/install.ps1。" >&2
     exit 1
     ;;
 esac
@@ -245,6 +323,92 @@ else
     fi
   fi
   trap - EXIT
+fi
+
+if [[ "${GATEWAY_ONLY}" -eq 1 ]]; then
+  step "3/4 初始化单二进制配置与独立密钥（零 Python、不覆盖已有配置）"
+  mkdir -p "${REPO_ROOT}/data"
+
+  GW_CFG="${REPO_ROOT}/config.json"
+  if [[ ! -f "${GW_CFG}" ]]; then
+    cat > "${GW_CFG}" <<'JSON'
+{
+  "host": "127.0.0.1",
+  "port": 8083,
+  "strict_proxy_binding": true,
+  "ext_sync_lease_min": 25
+}
+JSON
+    echo "  [OK] 已生成 config.json（默认绑定 127.0.0.1:8083，启用严格出口绑定）"
+  else
+    echo "  [OK] 保留已有 config.json"
+  fi
+
+  API_KEY_FILE="${REPO_ROOT}/api-key.txt"
+  if [[ ! -s "${API_KEY_FILE}" ]]; then
+    printf 'sk-wq-%s\n' "$(gen_random_hex 24)" > "${API_KEY_FILE}"
+    chmod 600 "${API_KEY_FILE}"
+    echo "  [OK] 已生成独立 API 密钥: api-key.txt"
+  else
+    echo "  [OK] 保留已有 api-key.txt"
+  fi
+
+  ADMIN_TOKEN_FILE="${REPO_ROOT}/admin-token.txt"
+  if [[ ! -s "${ADMIN_TOKEN_FILE}" ]]; then
+    printf '%s\n' "$(gen_random_hex 16)" > "${ADMIN_TOKEN_FILE}"
+    chmod 600 "${ADMIN_TOKEN_FILE}"
+    echo "  [OK] 已生成管理后台密码: admin-token.txt"
+  else
+    echo "  [OK] 保留已有 admin-token.txt"
+  fi
+
+  if [[ "${SKIP_START}" -eq 1 ]]; then
+    printf '\n已指定 --skip-start，跳过启动服务。可通过以下命令手动启动 8083 单二进制网关：\n'
+    printf '  ADMIN_TOKEN="$(cat admin-token.txt)" API_KEY="$(cat api-key.txt)" ./gemini-web2api-go --port 8083 --config config.json --db data/gemini.db\n'
+    exit 0
+  fi
+
+  step "4/4 拉起 8083 纯 Go 单进程网关（环境变量安全传密）"
+  API_KEY_VAL="$(tr -d '\r\n' < "${API_KEY_FILE}")"
+  ADMIN_TOK_VAL="$(tr -d '\r\n' < "${ADMIN_TOKEN_FILE}")"
+
+  if probe_gateway_ready 8083 "${API_KEY_VAL}"; then
+    echo "  [OK] 检测到 127.0.0.1:8083 已处于就绪状态"
+  else
+    PID_FILE="${REPO_ROOT}/gateway-only.pid"
+    LOG_FILE="${REPO_ROOT}/gateway-only.log"
+    (
+      cd "${REPO_ROOT}"
+      ADMIN_TOKEN="${ADMIN_TOK_VAL}" API_KEY="${API_KEY_VAL}" \
+        nohup "${GATEWAY_BIN}" --port 8083 --config "${GW_CFG}" --db "${REPO_ROOT}/data/gemini.db" \
+        >"${LOG_FILE}" 2>&1 &
+      echo $! > "${PID_FILE}"
+    )
+    READY=0
+    for _ in $(seq 1 60); do
+      if probe_gateway_ready 8083 "${API_KEY_VAL}"; then
+        READY=1
+        break
+      fi
+      sleep 0.25
+    done
+    if [[ "${READY}" -eq 1 ]]; then
+      echo "  [OK] 8083 单二进制网关已就绪 (PID: $(cat "${PID_FILE}"))"
+    else
+      echo "  [警告] 8083 在 15s 内未返回就绪，请检查 ${LOG_FILE}。" >&2
+    fi
+  fi
+
+  printf '\n==========================================================\n'
+  printf '  纯 Go 单二进制模式 (--gateway-only) 安装完成！\n'
+  printf '  - OpenAI / Codex Base URL : http://127.0.0.1:8083/v1\n'
+  printf '  - Claude Code (Anthropic) : ANTHROPIC_BASE_URL=http://127.0.0.1:8083\n'
+  printf '  - Google Gemini SDK       : http://127.0.0.1:8083/v1beta\n'
+  printf '  - API Key / 管理密码      : 分别保存在 api-key.txt 与 admin-token.txt\n'
+  printf '  - 管理后台                : http://127.0.0.1:8083/admin\n'
+  printf '  - 停止服务                : kill "$(cat gateway-only.pid)"\n'
+  printf '==========================================================\n'
+  exit 0
 fi
 
 # 3. Initialize config files & random local secrets

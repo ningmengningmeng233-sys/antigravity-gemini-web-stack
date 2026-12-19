@@ -330,6 +330,17 @@ def open_cancellable_loopback(
         raise
 
 
+DEFAULT_MAX_REQUEST_BODY_BYTES = 32 * 1024 * 1024
+
+
+class RequestBodyTooLargeError(Exception):
+    """Raised when an inbound HTTP request body exceeds max_request_body_bytes."""
+
+    def __init__(self, limit: int) -> None:
+        self.limit = int(limit)
+        super().__init__(f"Request body exceeds limit of {self.limit} bytes.")
+
+
 HOP_BY_HOP = {
     "connection",
     "keep-alive",

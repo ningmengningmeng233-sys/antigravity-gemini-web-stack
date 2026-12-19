@@ -194,9 +194,12 @@ func accountByID(id int64) *CookieAccount {
 	return &a
 }
 
-// accountDelete 删除一条。
+// accountDelete 删除一条，并同步清理持久化的浏览器扩展租约时间戳。
 func accountDelete(id int64) error {
 	_, err := getDB().Exec(`DELETE FROM accounts WHERE id=?`, id)
+	if err == nil {
+		clearAccountExtSync(id)
+	}
 	return err
 }
 
@@ -897,7 +900,8 @@ func checkAccountCookie(a CookieAccount) CookieCheck {
 	xsrfMu.Unlock()
 	markAccountResult(a.ID, true, "")
 	clearCheckDead(a.ID)
-	if picked.ID > 0 && a.ProxyID != picked.ID {
+	// 仅在账号首次尚未绑定出口（ProxyID <= 0）时初始化绑定，绝不在检测成功后擅自改绑已有 ProxyID 造成跨出口漂移。
+	if a.ProxyID <= 0 && picked.ID > 0 {
 		bindAccountProxy(a.ID, picked.ID)
 	}
 	detail := "登录态有效"
@@ -982,10 +986,15 @@ func mergeSetCookie(cookie string, setCookie []string) string {
 		}
 		parts = append(parts, kv[0]+"="+kv[1])
 	}
-	for name, val := range updates {
+	var added []string
+	for name := range updates {
 		if !seen[name] {
-			parts = append(parts, name+"="+val)
+			added = append(added, name)
 		}
+	}
+	sort.Strings(added)
+	for _, name := range added {
+		parts = append(parts, name+"="+updates[name])
 	}
 	return strings.Join(parts, "; ")
 }
@@ -1156,6 +1165,98 @@ func xsrfErrBlamesExit(err error) bool {
 	return true
 }
 
+// ─── 浏览器扩展单主控保活租约（lastExtSyncAt 追踪与 kv 持久化） ─────────────────
+
+var (
+	// identityNowFn 供扩展租约与保活单测注入确定性时钟，生产默认为 time.Now。
+	identityNowFn = time.Now
+
+	extSyncMu      sync.RWMutex
+	extSyncAtCache = map[int64]time.Time{}
+	extSyncLoaded  = map[int64]bool{}
+)
+
+func extSyncKVKey(accountID int64) string {
+	return fmt.Sprintf("ext_sync_ts:%d", accountID)
+}
+
+func noteAccountExtSync(accountID int64, at time.Time) {
+	if accountID <= 0 {
+		return
+	}
+	if at.IsZero() {
+		at = identityNowFn()
+	}
+	sec := at.Unix()
+	_ = kvSet(extSyncKVKey(accountID), strconv.FormatInt(sec, 10))
+	extSyncMu.Lock()
+	extSyncAtCache[accountID] = time.Unix(sec, 0)
+	extSyncLoaded[accountID] = true
+	extSyncMu.Unlock()
+}
+
+func lastAccountExtSyncAt(accountID int64) time.Time {
+	if accountID <= 0 {
+		return time.Time{}
+	}
+	extSyncMu.RLock()
+	if extSyncLoaded[accountID] {
+		t := extSyncAtCache[accountID]
+		extSyncMu.RUnlock()
+		return t
+	}
+	extSyncMu.RUnlock()
+
+	raw := strings.TrimSpace(kvGet(extSyncKVKey(accountID)))
+	var parsed time.Time
+	if raw != "" {
+		if sec, err := strconv.ParseInt(raw, 10, 64); err == nil && sec > 0 {
+			parsed = time.Unix(sec, 0)
+		}
+	}
+	extSyncMu.Lock()
+	if !extSyncLoaded[accountID] {
+		extSyncAtCache[accountID] = parsed
+		extSyncLoaded[accountID] = true
+	} else {
+		parsed = extSyncAtCache[accountID]
+	}
+	extSyncMu.Unlock()
+	return parsed
+}
+
+func clearAccountExtSync(accountID int64) {
+	if accountID <= 0 {
+		return
+	}
+	extSyncMu.Lock()
+	delete(extSyncAtCache, accountID)
+	delete(extSyncLoaded, accountID)
+	extSyncMu.Unlock()
+	_ = kvDelete(extSyncKVKey(accountID))
+}
+
+// accountUnderExtSyncLease 判断账号是否处于浏览器扩展单主控保活租约期内（ext_sync_lease_min > 0 且距最近同步不足该时长）。
+func accountUnderExtSyncLease(accountID int64) (bool, time.Duration) {
+	leaseMin := extSyncLeaseMin()
+	if leaseMin <= 0 || accountID <= 0 {
+		return false, 0
+	}
+	last := lastAccountExtSyncAt(accountID)
+	if last.IsZero() {
+		return false, 0
+	}
+	leaseDur := time.Duration(leaseMin) * time.Minute
+	elapsed := identityNowFn().Sub(last)
+	if elapsed < 0 {
+		elapsed = 0
+	}
+	if elapsed < leaseDur {
+		return true, leaseDur - elapsed
+	}
+	return false, 0
+}
+
 // accountSyncResult 是 accountSync 的结果：动作是 added / updated / unchanged。
 type accountSyncResult struct {
 	ID     int64  `json:"id"`
@@ -1216,10 +1317,12 @@ func accountSync(label string, authuser int, cookie string) (accountSyncResult, 
 				return accountSyncResult{}, err
 			}
 		}
+		noteAccountExtSync(id, identityNowFn())
 		return accountSyncResult{ID: id, Action: "added"}, nil
 	}
 
 	if hit.Cookie == c && hit.FailCount == 0 {
+		noteAccountExtSync(hit.ID, identityNowFn())
 		return accountSyncResult{ID: hit.ID, Action: "unchanged"}, nil
 	}
 	reenable := hit.Status == "disabled" && hit.FailCount >= maxCookieAuthFailures
@@ -1235,5 +1338,6 @@ func accountSync(label string, authuser int, cookie string) (accountSyncResult, 
 	if reenable {
 		logf("[cookie] 账号 #%d 收到新 cookie，已从自动停用中恢复", hit.ID)
 	}
+	noteAccountExtSync(hit.ID, identityNowFn())
 	return accountSyncResult{ID: hit.ID, Action: "updated"}, nil
 }

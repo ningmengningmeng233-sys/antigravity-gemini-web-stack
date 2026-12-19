@@ -28,6 +28,16 @@ function createRefreshButton(target) {
   return btn;
 }
 
+function formatLeaseHint(sessionOwner, leaseMinutes) {
+  if (sessionOwner !== "browser_lease") return "";
+  const mins = Number.isFinite(Number(leaseMinutes)) && Number(leaseMinutes) > 0
+    ? Math.floor(Number(leaseMinutes))
+    : 0;
+  return mins > 0
+    ? `已同步（浏览器主控保活，网关自动跳过重复轮转；租约 ${mins} 分钟）`
+    : "已同步（浏览器主控保活，网关自动跳过重复轮转）";
+}
+
 function render(r) {
   const items = $("items");
   const quickLinks = $("quickLinks");
@@ -41,12 +51,15 @@ function render(r) {
   }
 
   const when = new Date(r.at).toLocaleString();
+  const summaryLease = !r.error && !r.missingOSID ? formatLeaseHint(r.sessionOwner, r.leaseMinutes) : "";
   if (r.error) {
     $("summary").textContent = `${when} 同步失败：${r.error}`;
   } else if (r.skipped) {
-    $("summary").textContent = `${when}（${r.reason}：${r.message || "30 分钟内指纹未变，已跳过"}）`;
+    const base = `${when}（${r.reason}：${r.message || "30 分钟内指纹未变，已跳过"}）`;
+    $("summary").textContent = summaryLease ? `${base} · ${summaryLease}` : base;
   } else {
-    $("summary").textContent = `${when}（${r.reason}）`;
+    const base = `${when}（${r.reason}）`;
+    $("summary").textContent = summaryLease ? `${base} · ${summaryLease}` : base;
   }
 
   for (const i of r.items || []) {
@@ -57,6 +70,13 @@ function render(r) {
     line.className = "item-line";
     line.textContent = `${i.label || "未命名"} /u/${i.authuser}：${i.message}`;
     li.appendChild(line);
+
+    if (i.ok && !i.missingOSID && i.sessionOwner === "browser_lease") {
+      const leaseDiv = document.createElement("div");
+      leaseDiv.className = "item-lease";
+      leaseDiv.textContent = formatLeaseHint(i.sessionOwner, i.leaseMinutes);
+      li.appendChild(leaseDiv);
+    }
 
     if (!i.ok || i.missingOSID || i.needsRefresh) {
       const hint = document.createElement("div");

@@ -4,9 +4,11 @@ Pure Python 3.10+ standard library, zero third-party dependencies.
 """
 from __future__ import annotations
 
+import hmac
 import json
 import os
 import re
+import secrets
 import sys
 import threading
 import time
@@ -78,20 +80,93 @@ def _is_admin_path(normalized_path: str) -> bool:
     return low == "/admin" or low.startswith("/admin/")
 
 
-def _is_allowed_host_header(host_header: str | None) -> bool:
-    if not host_header:
-        return True
+_SAFE_REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+_SAFE_HOSTNAME_RE = re.compile(r"^[a-z0-9._-]{1,253}$")
+_SAFE_IPV6_LITERAL_RE = re.compile(r"^\[[0-9a-f:.]{2,64}\]$")
+
+
+def resolve_request_id(raw: str | None) -> str:
+    """Validate inbound X-Request-ID (`^[A-Za-z0-9._-]{1,64}$`) or generate a 16-byte random hex ID."""
+    if isinstance(raw, str):
+        cand = raw.strip()
+        if _SAFE_REQUEST_ID_RE.match(cand):
+            return cand
+    return secrets.token_hex(16)
+
+
+def is_loopback_host(host: str | None) -> bool:
+    low = (host or "").strip().lower()
+    return low in LOOPBACK_HOSTS
+
+
+def _is_valid_port(port_str: str) -> bool:
+    if not port_str or not port_str.isdigit():
+        return False
+    val = int(port_str)
+    return 1 <= val <= 65535
+
+
+def _is_allowed_host_header(host_header: str | None, *, allow_non_loopback: bool = False) -> bool:
+    """Validate HTTP/1.1 Host header; missing/empty Host is always rejected."""
+    if not isinstance(host_header, str):
+        return False
     raw = host_header.strip().lower()
-    if not raw:
-        return True
+    if not raw or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        return False
     if raw.startswith("["):
         end = raw.find("]")
         if end == -1:
             return False
         host_part = raw[: end + 1]
+        rest = raw[end + 1 :]
+        if rest:
+            if not rest.startswith(":") or not _is_valid_port(rest[1:]):
+                return False
+        if allow_non_loopback:
+            return bool(_SAFE_IPV6_LITERAL_RE.match(host_part))
+        return host_part in LOOPBACK_HOSTS
+    if ":" in raw:
+        host_part, port_part = raw.split(":", 1)
+        if not _is_valid_port(port_part):
+            return False
     else:
-        host_part = raw.split(":", 1)[0]
+        host_part = raw
+    if not host_part:
+        return False
+    if allow_non_loopback:
+        return bool(_SAFE_HOSTNAME_RE.match(host_part))
     return host_part in LOOPBACK_HOSTS
+
+
+def verify_client_auth_token(headers: Any, expected_token: str) -> tuple[bool, str]:
+    """Constant-time check of Authorization: Bearer / x-api-key / x-goog-api-key against expected_token."""
+    expected = (expected_token or "").strip()
+    if not expected:
+        return True, ""
+    if headers is None:
+        return False, "Missing authentication credentials."
+
+    candidates: list[str] = []
+    auth_hdr = headers.get("Authorization")
+    if isinstance(auth_hdr, str) and auth_hdr.strip():
+        stripped = auth_hdr.strip()
+        if stripped.lower().startswith("bearer "):
+            tok = stripped[7:].strip()
+            if tok:
+                candidates.append(tok)
+    for hdr_name in ("x-api-key", "x-goog-api-key"):
+        val = headers.get(hdr_name)
+        if isinstance(val, str) and val.strip():
+            candidates.append(val.strip())
+
+    if not candidates:
+        return False, "Missing authentication credentials (Authorization Bearer, x-api-key, or x-goog-api-key)."
+
+    exp_bytes = expected.encode("utf-8")
+    for cand in candidates:
+        if hmac.compare_digest(cand.encode("utf-8"), exp_bytes):
+            return True, ""
+    return False, "Invalid authentication credentials."
 
 
 def _parse_allowed_routes(routes: tuple[str, ...]) -> dict[str, set[str]]:

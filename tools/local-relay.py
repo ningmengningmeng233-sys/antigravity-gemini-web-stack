@@ -20,6 +20,7 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -98,6 +99,8 @@ _CancellableHTTPResponse = _transport._CancellableHTTPResponse
 _HTTPResponseAdapter = _transport._HTTPResponseAdapter
 open_cancellable_loopback = _transport.open_cancellable_loopback
 HOP_BY_HOP = _transport.HOP_BY_HOP
+DEFAULT_MAX_REQUEST_BODY_BYTES = _transport.DEFAULT_MAX_REQUEST_BODY_BYTES
+RequestBodyTooLargeError = _transport.RequestBodyTooLargeError
 resolve_secret_path = _transport.resolve_secret_path
 load_secret_text = _transport.load_secret_text
 probe_tcp_alive = _transport.probe_tcp_alive
@@ -118,6 +121,9 @@ _sanitize_model_name = _observability._sanitize_model_name
 _normalize_route_path = _observability._normalize_route_path
 _is_admin_path = _observability._is_admin_path
 _is_allowed_host_header = _observability._is_allowed_host_header
+is_loopback_host = _observability.is_loopback_host
+resolve_request_id = _observability.resolve_request_id
+verify_client_auth_token = _observability.verify_client_auth_token
 _parse_allowed_routes = _observability._parse_allowed_routes
 match_v1beta_model_action = _observability.match_v1beta_model_action
 strip_sensitive_query_params = _observability.strip_sensitive_query_params
@@ -258,6 +264,13 @@ class RelayConfig:
     cite_strip_enabled: bool = True
     drop_late_reasoning_enabled: bool = True
     config_path: Path | None = None
+    listen_host: str = "127.0.0.1"
+    client_auth_token: str = ""
+    allow_unauthenticated_lan: bool = False
+    max_request_body_bytes: int = DEFAULT_MAX_REQUEST_BODY_BYTES
+    mandatory_sse_max_buffer_bytes: int = _stream_mod.DEFAULT_MANDATORY_SSE_MAX_BUFFER_BYTES
+    max_relay_attempts: int = 2
+    health_deep_timeout_sec: float = 3.0
 
 
 class RelayState:
@@ -269,9 +282,11 @@ class RelayState:
         self.admin_blocked_count = 0
         self.cors_blocked_count = 0
         self.route_blocked_count = 0
+        self.auth_blocked_count = 0
         self.guard_corrected_count = 0
         self.guard_preserved_count = 0
         self.guard_contract_error_count = 0
+        self.last_gateway_ok: bool | None = None
         self._reader_pool = None
 
     def get_reader_pool(self, config: RelayConfig):
@@ -305,6 +320,14 @@ class RelayState:
         with self._lock:
             self.route_blocked_count += 1
 
+    def inc_auth_blocked(self) -> None:
+        with self._lock:
+            self.auth_blocked_count += 1
+
+    def set_gateway_ok(self, ok: bool) -> None:
+        with self._lock:
+            self.last_gateway_ok = bool(ok)
+
     def inc_guard_corrected(self) -> None:
         with self._lock:
             self.guard_corrected_count += 1
@@ -329,12 +352,72 @@ class RelayState:
                 "admin_blocked_count": self.admin_blocked_count,
                 "cors_blocked_count": self.cors_blocked_count,
                 "route_blocked_count": self.route_blocked_count,
+                "auth_blocked_count": self.auth_blocked_count,
                 "guard_corrected_count": self.guard_corrected_count,
                 "guard_preserved_count": self.guard_preserved_count,
                 "guard_contract_error_count": self.guard_contract_error_count,
                 "guard_reader_leaks": pool_snap["total_leaks"],
                 "guard_window_disabled": pool_snap["window_disabled"],
+                "last_gateway_ok": self.last_gateway_ok,
             }
+
+
+def validate_listen_security(
+    listen_host: str,
+    client_auth_token: str,
+    *,
+    allow_unauthenticated_lan: bool = False,
+    env: dict[str, str] | None = None,
+) -> None:
+    """Fail-closed check: non-loopback listen requires client_auth_token unless explicitly bypassed."""
+    if is_loopback_host(listen_host):
+        return
+    if (client_auth_token or "").strip():
+        return
+    environ = os.environ if env is None else env
+    env_allow = str(environ.get("WEBQUOTA_ALLOW_UNAUTHENTICATED_LAN", "")).strip().lower() in (
+        "1", "true", "yes", "on",
+    )
+    if allow_unauthenticated_lan or env_allow:
+        return
+    raise RuntimeError(
+        f"Refusing to bind relay on non-loopback host '{listen_host}' without client_auth_token "
+        "(set WEBQUOTA_RELAY_TOKEN / relay.client_auth_token, or explicitly opt in with "
+        "WEBQUOTA_ALLOW_UNAUTHENTICATED_LAN=1)."
+    )
+
+
+def probe_upstream_gateway(
+    config: RelayConfig,
+    http_open: Callable = loopback_urlopen,
+    *,
+    timeout: float = 3.0,
+    rid: str = "",
+) -> tuple[bool, int | None, str]:
+    """Actively probe upstream 8083 gateway via GET /v1/models with bounded timeout."""
+    target = config.upstream.rstrip("/") + "/v1/models"
+    headers: dict[str, str] = {}
+    if config.api_key:
+        headers["Authorization"] = f"Bearer {config.api_key}"
+    if rid:
+        headers["X-Request-ID"] = rid
+    req = urllib.request.Request(target, method="GET", headers=headers)
+    eff_timeout = max(0.2, float(timeout))
+    try:
+        with http_open(req, timeout=eff_timeout) as resp:
+            status = resp.status if hasattr(resp, "status") else resp.code
+            resp.read(4096)
+            ok = 200 <= int(status) < 300
+            return ok, int(status), "" if ok else f"unexpected_http_{status}"
+    except urllib.error.HTTPError as err:
+        code = int(getattr(err, "code", 0) or 0) or None
+        try:
+            err.close()
+        except Exception:
+            pass
+        return False, code, f"http_{code}" if code else "http_error"
+    except (OSError, urllib.error.URLError, Exception) as err:
+        return False, None, type(err).__name__
 
 
 def _extract_named_tool(payload: dict[str, Any]) -> str | None:
@@ -464,18 +547,39 @@ class Relay(BaseHTTPRequestHandler):
             record["guard_checked"] = False
         logger.emit(record)
 
-    def _build_upstream_request(self, config: RelayConfig, body: bytes | None, *, override_path: str | None = None) -> urllib.request.Request:
+    def _build_upstream_request(
+        self,
+        config: RelayConfig,
+        body: bytes | None,
+        *,
+        override_path: str | None = None,
+        rid: str | None = None,
+        budget_applied: bool | None = None,
+    ) -> urllib.request.Request:
         raw_path = override_path if override_path is not None else self.path
         clean_path = strip_sensitive_query_params(raw_path)
         target = config.upstream.rstrip("/") + clean_path
         request = urllib.request.Request(target, data=body, method=self.command)
         for name, value in self.headers.items():
             low = name.lower()
-            if low in HOP_BY_HOP or (override_path is not None and low.startswith("anthropic-")):
+            if (
+                low in HOP_BY_HOP
+                or low in ("x-request-id", "x-relay-budget-applied")
+                or (override_path is not None and low.startswith("anthropic-"))
+            ):
                 continue
             request.add_header(name, value)
         if override_path is not None and not request.has_header("Content-Type"):
             request.add_header("Content-Type", "application/json")
+        eff_rid = rid or getattr(self, "_current_rid", "")
+        if eff_rid:
+            request.add_header("X-Request-ID", eff_rid)
+        if budget_applied is True or (
+            budget_applied is None
+            and self.command == "POST"
+            and clean_path.split("?", 1)[0] == "/v1/chat/completions"
+        ):
+            request.add_header("X-Relay-Budget-Applied", "1")
         if clean_path.startswith("/v1beta/"):
             request.add_header("x-goog-api-key", config.api_key)
         request.add_header("Authorization", f"Bearer {config.api_key}")
@@ -495,6 +599,9 @@ class Relay(BaseHTTPRequestHandler):
             self.send_response(status)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(payload)))
+            rid = getattr(self, "_current_rid", "")
+            if rid:
+                self.send_header("X-Request-ID", rid)
             self.send_header("Connection", "close")
             self.end_headers()
             self.wfile.write(payload)
@@ -505,10 +612,14 @@ class Relay(BaseHTTPRequestHandler):
 
     def _send_buffered_response(self, status: int, headers, body: bytes) -> bool:
         try:
+            rid = getattr(self, "_current_rid", "")
             self.send_response(status)
             for name, value in headers.items():
-                if name.lower() not in HOP_BY_HOP:
+                low = name.lower()
+                if low not in HOP_BY_HOP and not (rid and low == "x-request-id"):
                     self.send_header(name, value)
+            if rid:
+                self.send_header("X-Request-ID", rid)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Connection", "close")
             self.end_headers()
@@ -521,10 +632,14 @@ class Relay(BaseHTTPRequestHandler):
 
     def _send_sse_headers(self, status: int, headers) -> bool:
         try:
+            rid = getattr(self, "_current_rid", "")
             self.send_response(status)
             for name, value in headers.items():
-                if name.lower() not in HOP_BY_HOP and name.lower() != "content-length":
+                low = name.lower()
+                if low not in HOP_BY_HOP and low != "content-length" and not (rid and low == "x-request-id"):
                     self.send_header(name, value)
+            if rid:
+                self.send_header("X-Request-ID", rid)
             self.send_header("Connection", "close")
             self.end_headers()
             return False
@@ -592,10 +707,16 @@ class Relay(BaseHTTPRequestHandler):
             filter_nonstream_body=_filter_nonstream_chat_body,
         )
 
-    def _read_request_body(self) -> tuple[bytes | None, bool]:
+    def _read_request_body(self, max_bytes: int | None = None) -> tuple[bytes | None, bool]:
+        limit = (
+            int(max_bytes)
+            if max_bytes is not None
+            else int(getattr(self._get_config(), "max_request_body_bytes", DEFAULT_MAX_REQUEST_BODY_BYTES))
+        )
         te = (self.headers.get("Transfer-Encoding") or "").lower()
         if "chunked" in te:
             chunks: list[bytes] = []
+            total_read = 0
             while True:
                 line = self.rfile.readline(65536)
                 if not line:
@@ -612,9 +733,12 @@ class Relay(BaseHTTPRequestHandler):
                         if not trailer or trailer in (b"\r\n", b"\n"):
                             break
                     break
+                if limit > 0 and (total_read + chunk_size) > limit:
+                    raise RequestBodyTooLargeError(limit)
                 data = self.rfile.read(chunk_size)
                 if len(data) != chunk_size:
                     return None, False
+                total_read += chunk_size
                 chunks.append(data)
                 if not self.rfile.readline(4):
                     return None, False
@@ -629,6 +753,8 @@ class Relay(BaseHTTPRequestHandler):
             return None, False
         if length < 0:
             return None, False
+        if limit > 0 and length > limit:
+            raise RequestBodyTooLargeError(limit)
         return (self.rfile.read(length) if length > 0 else None), True
 
     def _validate_boundary(self, config: RelayConfig) -> tuple[str, int, str] | None:
@@ -637,7 +763,8 @@ class Relay(BaseHTTPRequestHandler):
         if not path_ok:
             state.inc_route_blocked()
             return ("", 403, "blocked_target")
-        if not _is_allowed_host_header(self.headers.get("Host")):
+        allow_non_loopback_host = not is_loopback_host(getattr(config, "listen_host", "127.0.0.1"))
+        if not _is_allowed_host_header(self.headers.get("Host"), allow_non_loopback=allow_non_loopback_host):
             state.inc_route_blocked()
             return (norm_path, 403, "blocked_host")
         origin_hdr = self.headers.get("Origin")
@@ -657,10 +784,72 @@ class Relay(BaseHTTPRequestHandler):
             return (norm_path, deny_status, deny_reason)
         return None
 
+    def _check_client_auth(self, config: RelayConfig, route_path: str) -> tuple[bool, str]:
+        if self.command == "GET" and route_path == "/_relay/health":
+            return True, ""
+        token = (getattr(config, "client_auth_token", "") or "").strip()
+        if token:
+            return verify_client_auth_token(self.headers, token)
+        listen_host = getattr(config, "listen_host", "127.0.0.1")
+        if not is_loopback_host(listen_host) and not bool(getattr(config, "allow_unauthenticated_lan", False)):
+            return False, "Relay bound to non-loopback address without client_auth_token (fail-closed)."
+        return True, ""
+
+    def _handle_health(self, config: RelayConfig, state: RelayState, rid: str) -> None:
+        qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query, keep_blank_values=False)
+        is_deep = any(v.strip().lower() in ("1", "true", "yes", "on") for v in qs.get("deep", []))
+        snap = state.snapshot()
+        obs = self._get_observer(config)
+        auth_required = bool((getattr(config, "client_auth_token", "") or "").strip()) or (
+            not is_loopback_host(getattr(config, "listen_host", "127.0.0.1"))
+            and not bool(getattr(config, "allow_unauthenticated_lan", False))
+        )
+        payload: dict[str, Any] = {
+            "ok": True,
+            "deep": is_deep,
+            "gateway_ok": snap["last_gateway_ok"],
+            "auth_required": auth_required,
+            "upstream": config.upstream,
+            "proxy_enabled": config.proxy_enabled,
+            "proxy_host": config.proxy_host,
+            "proxy_port": config.proxy_port,
+            "context_length": config.context_length,
+            "in_flight": snap["in_flight"],
+            "admin_blocked_count": snap["admin_blocked_count"],
+            "cors_blocked_count": snap["cors_blocked_count"],
+            "route_blocked_count": snap["route_blocked_count"],
+            "auth_blocked_count": snap["auth_blocked_count"],
+            "observe_log_errors": obs.write_error_count if obs is not None else 0,
+            "policy_mode": config.policy_summary,
+            "policy_source": config.policy_source,
+            "guard_corrected_count": snap["guard_corrected_count"],
+            "guard_preserved_count": snap["guard_preserved_count"],
+            "guard_contract_error_count": snap["guard_contract_error_count"],
+            "guard_reader_leaks": snap["guard_reader_leaks"],
+            "guard_window_disabled": snap["guard_window_disabled"],
+        }
+        status_code = 200
+        if is_deep:
+            gw_ok, gw_status, gw_err = probe_upstream_gateway(
+                config,
+                http_open=self.http_open,
+                timeout=float(getattr(config, "health_deep_timeout_sec", 3.0)),
+                rid=rid,
+            )
+            state.set_gateway_ok(gw_ok)
+            payload["gateway_ok"] = gw_ok
+            payload["gateway_status"] = gw_status
+            if not gw_ok:
+                payload["ok"] = False
+                payload["gateway_error"] = gw_err
+                status_code = 503
+        self._send_json_error(status_code, payload)
+
     def _forward(self) -> None:
         config = self._get_config()
         t_req_start = self.monotonic_fn()
-        rid = secrets.token_hex(8)
+        rid = resolve_request_id(self.headers.get("X-Request-ID"))
+        self._current_rid = rid
         denied = self._validate_boundary(config)
         if denied is not None:
             norm_path, status_code, result_class = denied
@@ -682,30 +871,24 @@ class Relay(BaseHTTPRequestHandler):
         route_path, _ = _normalize_route_path(self.path)
         state = self._get_state()
         if self.command == "GET" and route_path == "/_relay/health":
-            snap = state.snapshot()
-            obs = self._get_observer(config)
-            self._send_json_error(
-                200,
-                {
-                    "ok": True,
-                    "upstream": config.upstream,
-                    "proxy_enabled": config.proxy_enabled,
-                    "proxy_host": config.proxy_host,
-                    "proxy_port": config.proxy_port,
-                    "context_length": config.context_length,
-                    "in_flight": snap["in_flight"],
-                    "admin_blocked_count": snap["admin_blocked_count"],
-                    "cors_blocked_count": snap["cors_blocked_count"],
-                    "route_blocked_count": snap["route_blocked_count"],
-                    "observe_log_errors": obs.write_error_count if obs is not None else 0,
-                    "policy_mode": config.policy_summary,
-                    "policy_source": config.policy_source,
-                    "guard_corrected_count": snap["guard_corrected_count"],
-                    "guard_preserved_count": snap["guard_preserved_count"],
-                    "guard_contract_error_count": snap["guard_contract_error_count"],
-                    "guard_reader_leaks": snap["guard_reader_leaks"],
-                    "guard_window_disabled": snap["guard_window_disabled"],
-                },
+            self._handle_health(config, state, rid)
+            return
+
+        auth_ok, auth_msg = self._check_client_auth(config, route_path)
+        if not auth_ok:
+            state.inc_auth_blocked()
+            if route_path == "/v1/messages":
+                err_payload = {"type": "error", "error": {"type": "authentication_error", "message": auth_msg}}
+            else:
+                err_payload = {"error": {"type": "authentication_error", "code": "unauthorized", "message": auth_msg}}
+            cancelled = self._send_json_error(401, err_payload)
+            t_end = self.monotonic_fn()
+            self._emit_observe(
+                config, rid=rid, attempt=0, final=True, method=self.command, route=route_path,
+                features=extract_sanitized_request_features(route_path, None), preprocess_ms=_round_ms(t_end - t_req_start),
+                ttfb_event_ms=None, first_content_ms=None, first_emit_ms=_round_ms(t_end - t_req_start),
+                total_ms=_round_ms(t_end - t_req_start), cancelled=cancelled, status=401,
+                retry_reason="none", result_class="unauthorized",
             )
             return
 
@@ -966,7 +1149,22 @@ class Relay(BaseHTTPRequestHandler):
             return
 
         coordinator = self._get_coordinator()
-        raw_body, ok = self._read_request_body()
+        try:
+            raw_body, ok = self._read_request_body()
+        except RequestBodyTooLargeError as err:
+            cancelled = self._send_json_error(
+                413,
+                {"error": {"type": "payload_too_large", "code": "payload_too_large", "message": str(err)}},
+            )
+            t_end = self.monotonic_fn()
+            self._emit_observe(
+                config, rid=rid, attempt=0, final=True, method=self.command, route=route_path,
+                features=extract_sanitized_request_features(route_path, None), preprocess_ms=_round_ms(t_end - t_req_start),
+                ttfb_event_ms=None, first_content_ms=None, first_emit_ms=_round_ms(t_end - t_req_start),
+                total_ms=_round_ms(t_end - t_req_start), cancelled=cancelled, status=413,
+                retry_reason="none", result_class="payload_too_large",
+            )
+            return
         if not ok:
             cancelled = self._send_json_error(
                 400, {"error": {"type": "invalid_request_error", "message": "Invalid Content-Length or chunked request body."}}
@@ -997,8 +1195,9 @@ class Relay(BaseHTTPRequestHandler):
             return
 
         preprocess_ms = _round_ms(self.monotonic_fn() - t_req_start)
+        max_attempts = max(1, min(2, int(getattr(config, "max_relay_attempts", 2))))
         ledger = RequestAttemptLedger(
-            rid=rid, max_relay_attempts=2,
+            rid=rid, max_relay_attempts=max_attempts,
             deadline_monotonic=t_req_start + max(1.0, float(config.upstream_timeout_sec)),
             tool_choice_mode=str(features.get("tool_choice_raw", "omitted")), named_tool=named_tool,
         )
@@ -1006,7 +1205,9 @@ class Relay(BaseHTTPRequestHandler):
         t_up_start = self.monotonic_fn()
         try:
             upstream_resp = self._open_upstream(self._build_upstream_request(config, body), timeout=config.upstream_timeout_sec, ledger=ledger)
+            self._get_state().set_gateway_ok(True)
         except urllib.error.HTTPError as err:
+            self._get_state().set_gateway_ok(True)
             self._handle_502_retry(
                 config, coordinator, body, pre_anchor_body, pre_anchor_parsed,
                 err=err, route_path=route_path, rid=rid, ledger=ledger, features=features,
@@ -1014,6 +1215,8 @@ class Relay(BaseHTTPRequestHandler):
             )
             return
         except (_ClientDisconnectedError, OSError) as err:
+            if not isinstance(err, _ClientDisconnectedError):
+                self._get_state().set_gateway_ok(False)
             self._finish_cancelled_or_connect_error(
                 config, rid=rid, ledger=ledger, route_path=route_path, features=features,
                 preprocess_ms=preprocess_ms, t_req_start=t_req_start, retry_reason="none", err=err,
@@ -1137,8 +1340,20 @@ def build_default_config(base_dir: Path | None = None, stack_config=None) -> Rel
             cite_strip_enabled=getattr(stack_config.relay, "cite_strip_enabled", True),
             drop_late_reasoning_enabled=getattr(stack_config.relay, "drop_late_reasoning_enabled", True),
             config_path=getattr(stack_config, "config_path", None),
+            listen_host=getattr(stack_config.relay, "host", "127.0.0.1"),
+            client_auth_token=getattr(stack_config.relay, "client_auth_token", ""),
+            allow_unauthenticated_lan=getattr(stack_config.relay, "allow_unauthenticated_lan", False),
+            max_request_body_bytes=getattr(stack_config.relay, "max_request_body_bytes", DEFAULT_MAX_REQUEST_BODY_BYTES),
+            max_relay_attempts=getattr(stack_config.relay, "max_relay_attempts", 2),
         )
-    return RelayConfig(api_key=api_key, admin_token=admin_token)
+    env_token = os.environ.get("WEBQUOTA_RELAY_TOKEN", "").strip()
+    env_allow_lan = os.environ.get("WEBQUOTA_ALLOW_UNAUTHENTICATED_LAN", "").strip().lower() in ("1", "true", "yes", "on")
+    return RelayConfig(
+        api_key=api_key,
+        admin_token=admin_token,
+        client_auth_token=env_token,
+        allow_unauthenticated_lan=env_allow_lan,
+    )
 
 
 class RelayHTTPServer(ThreadingHTTPServer):
@@ -1203,6 +1418,7 @@ def main(argv: list[str] | None = None) -> None:
         else (ns.positional_port if ns.positional_port is not None else (stack_cfg.relay.port if stack_cfg else default_port))
     )
     config = build_default_config(base_dir=Path(ns.root) if ns.root else None, stack_config=stack_cfg)
+    config.listen_host = host
     if ns.upstream:
         config.upstream = ns.upstream.rstrip("/")
     if ns.proxy_host is not None:
@@ -1210,6 +1426,21 @@ def main(argv: list[str] | None = None) -> None:
     if ns.proxy_port is not None:
         config.proxy_port = ns.proxy_port
         config.proxy_enabled = ns.proxy_port > 0
+
+    try:
+        validate_listen_security(
+            host,
+            config.client_auth_token,
+            allow_unauthenticated_lan=config.allow_unauthenticated_lan,
+        )
+    except RuntimeError as sec_err:
+        if sys.stderr is not None:
+            try:
+                sys.stderr.write(f"ERROR: {sec_err}\n")
+                sys.stderr.flush()
+            except OSError:
+                pass
+        raise SystemExit(2) from sec_err
 
     coordinator = ResetCoordinator()
     handler_cls = make_relay_handler(config=config, reset_coordinator=coordinator)

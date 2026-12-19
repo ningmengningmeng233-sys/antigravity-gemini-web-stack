@@ -18,6 +18,7 @@ ul { padding-left: 18px; margin: 8px 0; }
 li.ok { color: #1e8449; }
 li.fail { color: #c0392b; }
 .item-hint { margin-top: 4px; display: flex; flex-direction: column; gap: 4px; align-items: flex-start; font-size: 12px; }
+.item-lease { margin-top: 2px; font-size: 12px; opacity: 0.9; }
 .refresh-link { padding: 3px 8px; font-size: 12px; }
 .quick-links { margin-top: 8px; }
 .quick-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 4px; }

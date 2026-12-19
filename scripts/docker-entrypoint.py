@@ -1,16 +1,23 @@
 #!/usr/bin/env python3
 """Production Docker entrypoint for Antigravity x Gemini Web Stack.
 
-Manages:
-  1. Idempotent /data initialization (api-key.txt, admin-token.txt, config.json, stack-config.json)
-  2. Starting the 8083 Go gateway (bound to 127.0.0.1 inside container by default)
-  3. Waiting for 8083 readiness and running bootstrap-stack.py sync-gateway
-     (API key alignment, v3.2 tuning, and optional multi-proxy pool sync/rebalance)
-  4. Starting the 8084 Python relay (listening on RELAY_HOST=0.0.0.0 for Docker port mapping)
-  5. Supervising both processes and gracefully shutting down on SIGTERM / SIGINT
+Supports two modes:
+  - Default dual-process mode:
+      1. Idempotent /data initialization (api-key.txt, admin-token.txt, config.json, stack-config.json)
+      2. Starting the 8083 Go gateway (bound to 127.0.0.1 inside container by default)
+         with ADMIN_TOKEN / API_KEY passed via environment variables (never CLI args)
+      3. Waiting for 8083 readiness and running bootstrap-stack.py sync-gateway
+      4. Starting the 8084 Python relay (listening on RELAY_HOST=0.0.0.0) with
+         WEBQUOTA_RELAY_TOKEN auto-injected from /data/api-key.txt (or RELAY_CLIENT_TOKEN)
+      5. Supervising both processes and gracefully shutting down on SIGTERM / SIGINT
+  - Minimal Go single-binary mode (GATEWAY_ONLY=1):
+      Starts only the 8083 Go gateway (defaulting GATEWAY_HOST=0.0.0.0, PORT=8083),
+      providing OpenAI, Anthropic /v1/messages, Responses, and GenAI protocols directly
+      without running the 8084 Python relay.
 """
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 import shutil
@@ -21,7 +28,7 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 
 _LOOPBACK = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
@@ -37,6 +44,33 @@ def _parse_bool(raw: str | None, default: bool = False) -> bool:
     return default
 
 
+def _is_loopback_host(host: str) -> bool:
+    cleaned = (host or "").strip().strip("[]").lower()
+    if not cleaned:
+        return False
+    if cleaned == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(cleaned).is_loopback
+    except ValueError:
+        return False
+
+
+def resolve_gateway_only(environ: Mapping[str, str] | None = None) -> bool:
+    env_map = os.environ if environ is None else environ
+    return _parse_bool(env_map.get("GATEWAY_ONLY"), False)
+
+
+def resolve_gateway_bind(environ: Mapping[str, str] | None = None) -> tuple[str, int, bool]:
+    env_map = os.environ if environ is None else environ
+    gateway_only = resolve_gateway_only(env_map)
+    default_host = "0.0.0.0" if gateway_only else "127.0.0.1"
+    gateway_host = (env_map.get("GATEWAY_HOST") or "").strip() or default_host
+    port_raw = (env_map.get("GATEWAY_PORT") or (env_map.get("PORT") if gateway_only else "") or "8083").strip()
+    gateway_port = int(port_raw or "8083")
+    return gateway_host, gateway_port, gateway_only
+
+
 def _atomic_write_json(path: Path, data: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
@@ -44,9 +78,17 @@ def _atomic_write_json(path: Path, data: Any) -> None:
     os.replace(tmp, path)
 
 
-def _http_ready(url: str, timeout: float = 1.5) -> bool:
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _http_ready(url: str, timeout: float = 1.5, headers: dict[str, str] | None = None) -> bool:
+    req = urllib.request.Request(url, headers=dict(headers or {}))
     try:
-        with _LOOPBACK.open(url, timeout=timeout) as resp:
+        with _LOOPBACK.open(req, timeout=timeout) as resp:
             return 200 <= getattr(resp, "status", 200) < 500
     except urllib.error.HTTPError as err:
         return 200 <= err.code < 500
@@ -54,13 +96,19 @@ def _http_ready(url: str, timeout: float = 1.5) -> bool:
         return False
 
 
-def _wait_http_or_exit(proc: subprocess.Popen, url: str, name: str, timeout_sec: float = 30.0) -> None:
+def _wait_http_or_exit(
+    proc: subprocess.Popen,
+    url: str,
+    name: str,
+    timeout_sec: float = 30.0,
+    headers: dict[str, str] | None = None,
+) -> None:
     deadline = time.monotonic() + timeout_sec
     while time.monotonic() < deadline:
         rc = proc.poll()
         if rc is not None:
             raise RuntimeError(f"{name} exited prematurely during startup with code {rc}")
-        if _http_ready(url, timeout=1.5):
+        if _http_ready(url, timeout=1.5, headers=headers):
             return
         time.sleep(0.25)
     raise RuntimeError(f"{name} did not become ready at {url} within {timeout_sec:.0f}s")
@@ -87,6 +135,66 @@ def _terminate_proc(proc: subprocess.Popen | None, name: str, grace_sec: float =
         pass
 
 
+def build_gateway_launch(
+    *,
+    gateway_bin: Path,
+    gateway_port: int,
+    config_path: Path,
+    db_path: Path,
+    proxy_url: str,
+    admin_token: str,
+    api_key: str,
+    base_env: Mapping[str, str],
+) -> tuple[list[str], dict[str, str]]:
+    """Build 8083 gateway command and environment without exposing secrets in argv."""
+    gw_cmd = [
+        str(gateway_bin),
+        "--port",
+        str(gateway_port),
+        "--config",
+        str(config_path),
+        "--db",
+        str(db_path),
+    ]
+    if proxy_url and proxy_url.lower() not in ("auto", "none", "direct", "disabled", "off"):
+        gw_cmd.extend(["--proxy", proxy_url])
+
+    gw_env = dict(base_env)
+    if admin_token:
+        gw_env["ADMIN_TOKEN"] = admin_token
+    if api_key:
+        gw_env["API_KEY"] = api_key
+    return gw_cmd, gw_env
+
+
+def build_relay_env(
+    *,
+    relay_host: str,
+    api_key: str,
+    base_env: Mapping[str, str],
+) -> tuple[dict[str, str], str]:
+    """Build 8084 relay environment, enforcing client auth on non-loopback listeners."""
+    rl_env = dict(base_env)
+    custom_token = str(
+        base_env.get("RELAY_CLIENT_TOKEN") or base_env.get("WEBQUOTA_RELAY_TOKEN") or ""
+    ).strip()
+    allow_unauth_lan = _parse_bool(base_env.get("WEBQUOTA_ALLOW_UNAUTHENTICATED_LAN"), False)
+
+    if custom_token:
+        rl_env["WEBQUOTA_RELAY_TOKEN"] = custom_token
+        return rl_env, "custom_token"
+    if not _is_loopback_host(relay_host):
+        if allow_unauth_lan:
+            return rl_env, "disabled_unauth_lan"
+        if not api_key:
+            raise RuntimeError(
+                f"Refusing to start 8084 relay on non-loopback host {relay_host!r} without api-key.txt or RELAY_CLIENT_TOKEN"
+            )
+        rl_env["WEBQUOTA_RELAY_TOKEN"] = api_key
+        return rl_env, "auto_api_key"
+    return rl_env, "disabled_loopback"
+
+
 def prepare_container_data(
     *,
     app_dir: Path,
@@ -97,8 +205,10 @@ def prepare_container_data(
     relay_port: int,
     proxy_url: str,
     proxy_pool_json: str,
+    environ: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Initialize /data configs and secrets without overwriting existing credentials."""
+    env_map = os.environ if environ is None else environ
     data_dir.mkdir(parents=True, exist_ok=True)
     if not os.access(data_dir, os.W_OK):
         raise PermissionError(
@@ -177,7 +287,17 @@ def prepare_container_data(
 
     _atomic_write_json(stack_cfg_path, stack_cfg)
 
-    # 3. Bootstrap missing secrets via bootstrap-stack.py init-files
+    # 3. Seed missing secrets from explicit env if provided, then bootstrap remaining via init-files
+    admin_token_path = data_dir / "admin-token.txt"
+    env_admin_token = str(env_map.get("ADMIN_TOKEN") or "").strip()
+    if env_admin_token and (not admin_token_path.is_file() or not admin_token_path.read_text(encoding="utf-8", errors="ignore").strip()):
+        _atomic_write_text(admin_token_path, env_admin_token + "\n")
+
+    api_key_path = data_dir / "api-key.txt"
+    env_api_key = str(env_map.get("API_KEY") or "").strip()
+    if env_api_key and (not api_key_path.is_file() or not api_key_path.read_text(encoding="utf-8", errors="ignore").strip()):
+        _atomic_write_text(api_key_path, env_api_key + "\n")
+
     bootstrap_py = app_dir / "tools" / "bootstrap-stack.py"
     init_proc = subprocess.run(
         [sys.executable, str(bootstrap_py), "init-files", "--root", str(data_dir)],
@@ -192,8 +312,8 @@ def prepare_container_data(
         "config_path": gw_cfg_path,
         "stack_config_path": stack_cfg_path,
         "db_path": data_dir / "gemini.db",
-        "admin_token_path": data_dir / "admin-token.txt",
-        "api_key_path": data_dir / "api-key.txt",
+        "admin_token_path": admin_token_path,
+        "api_key_path": api_key_path,
     }
 
 
@@ -201,8 +321,7 @@ def main() -> int:
     app_dir = Path(os.environ.get("WEBQUOTA_APP_DIR", "/app")).resolve()
     data_dir = Path(os.environ.get("WEBQUOTA_DATA_DIR") or os.environ.get("WEBQUOTA_ROOT") or "/data").resolve()
 
-    gateway_host = (os.environ.get("GATEWAY_HOST") or "127.0.0.1").strip() or "127.0.0.1"
-    gateway_port = int(os.environ.get("GATEWAY_PORT") or "8083")
+    gateway_host, gateway_port, gateway_only = resolve_gateway_bind(os.environ)
     relay_host = (os.environ.get("RELAY_HOST") or "0.0.0.0").strip() or "0.0.0.0"
     relay_port = int(os.environ.get("RELAY_PORT") or "8084")
     proxy_url = (os.environ.get("PROXY_URL") or os.environ.get("WEBQUOTA_PROXY_URL") or "").strip()
@@ -219,6 +338,7 @@ def main() -> int:
         relay_port=relay_port,
         proxy_url=proxy_url,
         proxy_pool_json=proxy_pool_json,
+        environ=os.environ,
     )
 
     child_env = os.environ.copy()
@@ -234,26 +354,25 @@ def main() -> int:
         child_env["WEBQUOTA_PROXY_URL"] = proxy_url
 
     admin_token = paths["admin_token_path"].read_text(encoding="utf-8").strip()
+    api_key = paths["api_key_path"].read_text(encoding="utf-8").strip()
     gateway_bin = app_dir / "gemini-web2api-go"
     if not gateway_bin.is_file():
         raise FileNotFoundError(f"Gateway binary not found at {gateway_bin}")
 
-    gw_cmd = [
-        str(gateway_bin),
-        "--port",
-        str(gateway_port),
-        "--config",
-        str(paths["config_path"]),
-        "--db",
-        str(paths["db_path"]),
-        "--admin-token",
-        admin_token,
-    ]
-    if proxy_url and proxy_url.lower() not in ("auto", "none", "direct", "disabled", "off"):
-        gw_cmd.extend(["--proxy", proxy_url])
+    gw_cmd, gw_env = build_gateway_launch(
+        gateway_bin=gateway_bin,
+        gateway_port=gateway_port,
+        config_path=paths["config_path"],
+        db_path=paths["db_path"],
+        proxy_url=proxy_url,
+        admin_token=admin_token,
+        api_key=api_key,
+        base_env=child_env,
+    )
 
+    mode_label = "GATEWAY_ONLY" if gateway_only else "dual-process"
     print(
-        f"[entrypoint] Starting 8083 gateway on {gateway_host}:{gateway_port} (db={paths['db_path']})",
+        f"[entrypoint] Starting 8083 gateway ({mode_label}) on {gateway_host}:{gateway_port} (db={paths['db_path']})",
         flush=True,
     )
     if not proxy_url and not proxy_pool_json:
@@ -276,15 +395,22 @@ def main() -> int:
     signal.signal(signal.SIGINT, _on_signal)
 
     try:
-        gw_proc = subprocess.Popen(gw_cmd, cwd=str(data_dir), env=child_env)
+        gw_proc = subprocess.Popen(gw_cmd, cwd=str(data_dir), env=gw_env)
         internal_gw_base = f"http://127.0.0.1:{gateway_port}"
-        _wait_http_or_exit(gw_proc, f"{internal_gw_base}/v1/models", "gateway(8083)", timeout_sec=30.0)
+        gw_headers = {"Authorization": f"Bearer {api_key}"} if api_key else None
+        _wait_http_or_exit(
+            gw_proc,
+            f"{internal_gw_base}/v1/models",
+            "gateway(8083)",
+            timeout_sec=30.0,
+            headers=gw_headers,
+        )
         print("[entrypoint] 8083 gateway is ready.", flush=True)
 
         if stop_requested:
             return 0
 
-        # Align API key, v3.2 gateway tuning, and multi-proxy pool
+        # Align API key, v4.0 gateway tuning (strict_proxy_binding, ext_sync_lease_min), and multi-proxy pool
         sync_cmd = [
             sys.executable,
             str(app_dir / "tools" / "bootstrap-stack.py"),
@@ -303,6 +429,24 @@ def main() -> int:
         if sync_proc.returncode != 0:
             raise RuntimeError(f"bootstrap-stack sync-gateway failed with exit code {sync_proc.returncode}")
 
+        if gateway_only:
+            print(
+                f"[entrypoint] Stack ready (GATEWAY_ONLY=1: 8083 Go gateway active on {gateway_host}:{gateway_port}, 8084 relay disabled).",
+                flush=True,
+            )
+            while not stop_requested:
+                gw_rc = gw_proc.poll()
+                if gw_rc is not None:
+                    print(f"[entrypoint] gateway(8083) exited unexpectedly with code {gw_rc}", file=sys.stderr, flush=True)
+                    return gw_rc or 1
+                time.sleep(0.5)
+            return 0
+
+        rl_env, auth_source = build_relay_env(
+            relay_host=relay_host,
+            api_key=api_key,
+            base_env=child_env,
+        )
         rl_cmd = [
             sys.executable,
             str(app_dir / "tools" / "local-relay.py"),
@@ -315,9 +459,12 @@ def main() -> int:
             "--config",
             str(paths["stack_config_path"]),
         ]
-        print(f"[entrypoint] Starting 8084 relay on {relay_host}:{relay_port}", flush=True)
-        rl_proc = subprocess.Popen(rl_cmd, cwd=str(data_dir), env=child_env)
-        _wait_http_or_exit(rl_proc, f"http://127.0.0.1:{relay_port}/_relay/health", "relay(8084)", timeout_sec=15.0)
+        print(
+            f"[entrypoint] Starting 8084 relay on {relay_host}:{relay_port} (client_auth={auth_source})",
+            flush=True,
+        )
+        rl_proc = subprocess.Popen(rl_cmd, cwd=str(data_dir), env=rl_env)
+        _wait_http_or_exit(rl_proc, f"http://127.0.0.1:{relay_port}/_relay/health?deep=1", "relay(8084)", timeout_sec=15.0)
         print("[entrypoint] Stack ready (8083 gateway + 8084 relay active).", flush=True)
 
         while not stop_requested:

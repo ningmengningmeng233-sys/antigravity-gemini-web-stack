@@ -238,3 +238,93 @@ test('sync-extension: single-account failure and missingOSID pinpoint /u/N and p
   assert.equal(resOsid.items[1].refreshUrl, 'https://gemini.google.com/u/1');
   assert.equal(hMissingOsid.storage.lastSyncMeta, undefined);
 });
+
+test('sync-extension: parses session_owner/lease_minutes and renders single-master browser lease status in popup', async () => {
+  const h = createHarness({
+    fetchHandler: async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        success: true,
+        message: 'updated',
+        session_owner: 'browser_lease',
+        lease_minutes: 25,
+      }),
+    }),
+  });
+  const t0 = 1_800_000_000_000;
+  const r1 = await h.syncOnce('定时', { nowMs: t0 });
+  assert.equal(r1.sessionOwner, 'browser_lease');
+  assert.equal(r1.leaseMinutes, 25);
+  assert.equal(r1.items[0].sessionOwner, 'browser_lease');
+  assert.equal(r1.items[0].leaseMinutes, 25);
+
+  // Preserved across 30m fingerprint dedup skip
+  const r2 = await h.syncOnce('定时', { nowMs: t0 + 10 * 60_000 });
+  assert.equal(r2.skipped, true);
+  assert.equal(r2.sessionOwner, 'browser_lease');
+  assert.equal(r2.leaseMinutes, 25);
+
+  // Verify popup.js render() displays single-master browser lease notice cleanly
+  const popupSource = fs.readFileSync(path.join(__dirname, 'popup.js'), 'utf-8');
+  function makeNode(tag) {
+    return {
+      tag,
+      className: '',
+      textContent: '',
+      hidden: false,
+      disabled: false,
+      title: '',
+      children: [],
+      listeners: {},
+      appendChild(child) {
+        this.children.push(child);
+        return child;
+      },
+      addEventListener(evt, fn) {
+        this.listeners[evt] = fn;
+      },
+    };
+  }
+  const elements = {
+    summary: makeNode('div'),
+    items: makeNode('ul'),
+    quickLinks: makeNode('div'),
+    syncNow: makeNode('button'),
+    openOptions: makeNode('button'),
+  };
+  const popupCtx = vm.createContext({
+    chrome: {
+      storage: { local: { get: async () => ({ lastResult: null }) } },
+      runtime: { sendMessage: async () => r1, openOptionsPage: () => {} },
+      tabs: { create: () => {} },
+    },
+    document: {
+      getElementById: (id) => elements[id],
+      createElement: (tag) => makeNode(tag),
+    },
+    window: { open: () => {} },
+    Date,
+    Number,
+    Array,
+    Object,
+    String,
+    Boolean,
+    Math,
+    Promise,
+  });
+  vm.runInContext(popupSource, popupCtx, { filename: 'popup.js' });
+  popupCtx.render(r1);
+  assert.ok(elements.summary.textContent.includes('浏览器主控保活，网关自动跳过重复轮转'));
+  assert.ok(elements.summary.textContent.includes('25 分钟'));
+  const renderedItemTexts = elements.items.children.flatMap((li) => li.children.map((c) => c.textContent));
+  assert.ok(renderedItemTexts.some((t) => t.includes('已同步（浏览器主控保活，网关自动跳过重复轮转')));
+
+  // Backward compatibility: older server without session_owner renders without lease badge
+  popupCtx.render({
+    at: t0,
+    reason: '手动',
+    items: [{ label: 'Acc0', authuser: 0, ok: true, message: 'updated' }],
+  });
+  assert.equal(elements.summary.textContent.includes('浏览器主控保活'), false);
+});

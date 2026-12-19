@@ -37,6 +37,7 @@ DEFAULT_GATEWAY_HOST = "127.0.0.1"
 DEFAULT_GATEWAY_PORT = 8083
 DEFAULT_RELAY_HOST = "127.0.0.1"
 DEFAULT_RELAY_PORT = 8084
+DEFAULT_MAX_REQUEST_BODY_BYTES = 32 * 1024 * 1024
 DEFAULT_CONTEXT_LENGTH = 1000000
 DEFAULT_MAX_INLINE_PROMPT_BYTES = 3800000
 DEFAULT_PROXY_FALLBACK = "http://127.0.0.1:7897"
@@ -788,6 +789,10 @@ class RelaySettings:
     guard_max_readers: int = 8
     cite_strip_enabled: bool = True
     drop_late_reasoning_enabled: bool = True
+    client_auth_token: str = ""
+    allow_unauthenticated_lan: bool = False
+    max_request_body_bytes: int = DEFAULT_MAX_REQUEST_BODY_BYTES
+    max_relay_attempts: int = 2
 
     @property
     def base_url(self) -> str:
@@ -890,6 +895,10 @@ class StackConfig:
                 "enable_overflow_400": self.relay.enable_overflow_400,
                 "cite_strip_enabled": self.relay.cite_strip_enabled,
                 "drop_late_reasoning_enabled": self.relay.drop_late_reasoning_enabled,
+                "client_auth_configured": bool(self.relay.client_auth_token),
+                "allow_unauthenticated_lan": self.relay.allow_unauthenticated_lan,
+                "max_request_body_bytes": self.relay.max_request_body_bytes,
+                "max_relay_attempts": self.relay.max_relay_attempts,
             },
             "relay_policy": {
                 "budget_mode": self.relay_policy.budget_mode,
@@ -1136,6 +1145,32 @@ def load_stack_config(
         environ.get("WEBQUOTA_DROP_LATE_REASONING_ENABLED"),
         _parse_bool(rl_raw.get("drop_late_reasoning_enabled"), True),
     )
+    client_auth_token = (
+        environ.get("WEBQUOTA_RELAY_TOKEN")
+        or rl_raw.get("client_auth_token")
+        or ""
+    ).strip()
+    allow_unauthenticated_lan = _parse_bool(
+        environ.get("WEBQUOTA_ALLOW_UNAUTHENTICATED_LAN"),
+        _parse_bool(rl_raw.get("allow_unauthenticated_lan"), False),
+    )
+    max_request_body_bytes = max(
+        1024,
+        _parse_int(
+            environ.get("WEBQUOTA_MAX_REQUEST_BODY_BYTES") or rl_raw.get("max_request_body_bytes"),
+            DEFAULT_MAX_REQUEST_BODY_BYTES,
+        ),
+    )
+    max_relay_attempts = max(
+        1,
+        min(
+            2,
+            _parse_int(
+                environ.get("WEBQUOTA_RELAY_MAX_ATTEMPTS") or rl_raw.get("max_relay_attempts"),
+                2,
+            ),
+        ),
+    )
     relay = RelaySettings(
         host=rl_host,
         port=rl_port,
@@ -1155,6 +1190,10 @@ def load_stack_config(
         guard_max_readers=guard_max_readers,
         cite_strip_enabled=cite_strip_enabled,
         drop_late_reasoning_enabled=drop_late_reasoning_enabled,
+        client_auth_token=client_auth_token,
+        allow_unauthenticated_lan=allow_unauthenticated_lan,
+        max_request_body_bytes=max_request_body_bytes,
+        max_relay_attempts=max_relay_attempts,
     )
 
     # Relay policy (WO-01: defaults off/window/observe/false, fail-closed retain last valid)

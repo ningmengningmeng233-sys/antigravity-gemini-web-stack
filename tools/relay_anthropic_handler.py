@@ -31,6 +31,7 @@ from relay_observability import (
 from relay_preprocess import _preprocess_chat_payload_internal
 from relay_transport import (
     RequestAttemptLedger,
+    RequestBodyTooLargeError,
     _ClientDisconnectedError,
     _is_socket_eof_or_closed,
     is_proxy_unavailable_error,
@@ -394,9 +395,12 @@ def _stream_anthropic_sse(
 
     with upstream_resp:
         try:
+            eff_rid = rid or getattr(handler, "_current_rid", "")
             handler.send_response(200)
             handler.send_header("Content-Type", "text/event-stream; charset=utf-8")
             handler.send_header("Cache-Control", "no-cache")
+            if eff_rid:
+                handler.send_header("X-Request-ID", eff_rid)
             handler.send_header("Connection", "close")
             handler.end_headers()
             ledger.mark_committed()
@@ -578,7 +582,8 @@ def handle_anthropic_messages(
         )
         return
 
-    auth_ok, auth_msg = ra.verify_anthropic_auth(handler.headers, config.api_key)
+    expected_client_key = (getattr(config, "client_auth_token", "") or "").strip() or config.api_key
+    auth_ok, auth_msg = ra.verify_anthropic_auth(handler.headers, expected_client_key)
     if not auth_ok:
         _emit_anthropic_early_error(
             handler, config, rid=rid, route_path=route_path, features=empty_feats, t_req_start=t_req_start,
@@ -586,7 +591,14 @@ def handle_anthropic_messages(
         )
         return
 
-    raw_body, ok = handler._read_request_body()
+    try:
+        raw_body, ok = handler._read_request_body()
+    except RequestBodyTooLargeError as err:
+        _emit_anthropic_early_error(
+            handler, config, rid=rid, route_path=route_path, features=empty_feats, t_req_start=t_req_start,
+            status=413, error_envelope=ra.make_anthropic_error(413, str(err)), result_class="payload_too_large",
+        )
+        return
     if not ok or not raw_body:
         _emit_anthropic_early_error(
             handler, config, rid=rid, route_path=route_path, features=empty_feats, t_req_start=t_req_start,
@@ -647,9 +659,10 @@ def handle_anthropic_messages(
         return
 
     preprocess_ms = _round_ms(handler.monotonic_fn() - t_req_start)
+    max_attempts = max(1, min(2, int(getattr(config, "max_relay_attempts", 2))))
     ledger = RequestAttemptLedger(
         rid=rid,
-        max_relay_attempts=2,
+        max_relay_attempts=max_attempts,
         deadline_monotonic=t_req_start + max(1.0, float(config.upstream_timeout_sec)),
         tool_choice_mode=str(features.get("tool_choice_raw", "omitted")),
     )

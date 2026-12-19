@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
 
 // keyCookieWants 是判断一条 cookie 是否"复制全了"要看的关键项。
@@ -176,6 +177,8 @@ func handleAdminCookieItem(w http.ResponseWriter, r *http.Request) {
 					detail := "保活成功"
 					if len(names) > 0 {
 						detail = "保活成功，刷新了 " + strings.Join(names, ", ")
+					} else if active, rem := accountUnderExtSyncLease(a.ID); active {
+						detail = fmt.Sprintf("浏览器扩展主控保活租约生效中（剩余 %s），已跳过网关重复轮转", rem.Round(time.Second))
 					}
 					writeJSON(w, 200, map[string]interface{}{
 						"ok": true, "detail": detail, "refreshed": names, "next_sec": int(iv.Seconds())})
@@ -326,9 +329,19 @@ func handleAdminCookieSync(w http.ResponseWriter, r *http.Request) {
 	if res.Action != "unchanged" {
 		logf("[cookies] 扩展同步：账号 #%d %s label=%q authuser=%d", res.ID, res.Action, strings.TrimSpace(p.Label), p.AuthUser)
 	}
+	leaseMin := extSyncLeaseMin()
+	sessionOwner := "browser_lease"
+	if leaseMin <= 0 {
+		sessionOwner = "gateway"
+		leaseMin = 0
+	}
 	writeJSON(w, 200, map[string]interface{}{
-		"success": true, "id": res.ID, "action": res.Action,
-		"message": fmt.Sprintf(msg, res.ID),
+		"success":       true,
+		"id":            res.ID,
+		"action":        res.Action,
+		"message":       fmt.Sprintf(msg, res.ID),
+		"session_owner": sessionOwner,
+		"lease_minutes": leaseMin,
 	})
 }
 

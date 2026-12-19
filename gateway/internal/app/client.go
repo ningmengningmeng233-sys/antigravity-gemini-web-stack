@@ -1,10 +1,15 @@
 package app
 
 import (
+	"bufio"
 	"context"
 	"crypto/sha1"
+	"crypto/tls"
+	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -20,8 +25,13 @@ import (
 )
 
 var (
-	clientCache   = map[string]tls_client.HttpClient{}
-	clientCacheMu sync.RWMutex
+	clientCache         = map[string]tls_client.HttpClient{}
+	proxyTLSClientCache = map[string]tls_client.HttpClient{}
+	clientCacheMu       sync.RWMutex
+
+	// tlsClientExtraOpts 仅供单测注入（如对本机 httptest.NewTLSServer 自签证书传 WithInsecureSkipVerify），
+	// 生产环境恒为空，严格校验服务端 X.509 证书。
+	tlsClientExtraOpts []tls_client.HttpClientOption
 )
 
 // resolveProfile maps a config string to a tls-client ClientProfile.
@@ -55,10 +65,12 @@ func resolveProfile(name string) profiles.ClientProfile {
 	}
 }
 
-// getTLSClient returns a tls-client for direct connections only; its fingerprint follows
+func proxyClientCacheKey(imp, proxyURL string, timeout int) string {
+	return fmt.Sprintf("%s|%s|%d", imp, strings.TrimSpace(proxyURL), timeout)
+}
+
+// getTLSClient returns a tls-client for direct connections; its fingerprint follows
 // effectiveImpersonate() (default Chrome 146, Firefox_147 when the firefox toggle is on).
-// For proxied connections we use stdlib (see getStdlibClient) — tls-client's SOCKS5
-// implementation is fragile compared to net/http.
 func getTLSClient() tls_client.HttpClient {
 	return tlsClientWithin(rtCfg().RequestTimeout)
 }
@@ -69,17 +81,16 @@ func getTLSStreamClient() tls_client.HttpClient {
 	return tlsClientWithin(0)
 }
 
-// tlsClientWithin 是整次请求限时 timeout 秒（0 = 不限）的 tls-client。
+// tlsClientWithin 是整次请求限时 timeout 秒（0 = 不限）的直连 tls-client。
 func tlsClientWithin(timeout int) tls_client.HttpClient {
 	imp := effectiveImpersonate()
-	// 缓存 key 带上超时：超时是建客户端时定死的，面板改了 request_timeout_sec
-	// 要换一个新客户端才生效（只按 imp 缓存时要重启进程才生效）。
 	key := fmt.Sprintf("%s|%d", imp, timeout)
 	clientCacheMu.RLock()
 	if c, ok := clientCache[key]; ok {
 		clientCacheMu.RUnlock()
 		return c
 	}
+	extra := append([]tls_client.HttpClientOption(nil), tlsClientExtraOpts...)
 	clientCacheMu.RUnlock()
 
 	clientCacheMu.Lock()
@@ -87,7 +98,7 @@ func tlsClientWithin(timeout int) tls_client.HttpClient {
 	if c, ok := clientCache[key]; ok {
 		return c
 	}
-	client, err := newTLSClient(imp, timeout)
+	client, err := newTLSClient(imp, timeout, extra...)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "[client] tls-client init failed: %v\n", err)
 		os.Exit(1)
@@ -96,37 +107,79 @@ func tlsClientWithin(timeout int) tls_client.HttpClient {
 	return client
 }
 
-// newTLSClient 新建一个指纹 imp、整次请求限时 timeout 秒（0 = 不限）的 tls-client，
-// 拨号用 tlsDialer（见下）。测试在 extra 里加上不校验证书，别的配置跟线上同一套。
+// newTLSClient 新建一个指纹 imp、整次请求限时 timeout 秒（0 = 不限）的直连 tls-client。
 func newTLSClient(imp string, timeout int, extra ...tls_client.HttpClientOption) (tls_client.HttpClient, error) {
+	idleTimeout := 20 * time.Second
 	opts := append([]tls_client.HttpClientOption{
 		tls_client.WithTimeoutSeconds(timeout),
 		tls_client.WithClientProfile(resolveProfile(imp)),
 		tls_client.WithNotFollowRedirects(),
+		tls_client.WithTransportOptions(&tls_client.TransportOptions{
+			IdleConnTimeout:     &idleTimeout,
+			MaxIdleConns:        100,
+			MaxIdleConnsPerHost: 20,
+		}),
 		tls_client.WithProxyDialerFactory(newTLSDialer),
 	}, extra...)
 	return tls_client.NewHttpClient(tls_client.NewNoopLogger(), opts...)
 }
 
-// ─── tls-client 的拨号 ───────────────────────────────────────────────────────
+// proxiedTLSClientWithin 按 (impersonate, proxyURL, timeout) 缓存并返回走代理隧道的 tls-client，
+// 使代理链路与直连一样具备完整浏览器 uTLS ClientHello + ALPN HTTP/2 帧指纹。
+func proxiedTLSClientWithin(imp, proxyURL string, timeout int) (tls_client.HttpClient, error) {
+	key := proxyClientCacheKey(imp, proxyURL, timeout)
+	clientCacheMu.RLock()
+	if c, ok := proxyTLSClientCache[key]; ok {
+		clientCacheMu.RUnlock()
+		return c, nil
+	}
+	extra := append([]tls_client.HttpClientOption(nil), tlsClientExtraOpts...)
+	clientCacheMu.RUnlock()
+
+	clientCacheMu.Lock()
+	defer clientCacheMu.Unlock()
+	if c, ok := proxyTLSClientCache[key]; ok {
+		return c, nil
+	}
+	c, err := newProxiedTLSClient(imp, proxyURL, timeout, extra...)
+	if err != nil {
+		return nil, err
+	}
+	proxyTLSClientCache[key] = c
+	return c, nil
+}
+
+// newProxiedTLSClient 创建经由 HTTP/HTTPS/SOCKS5 代理隧道的 tls-client。
 //
-// tls-client 的 HTTP/2 连接断了（空闲被关、对端 GOAWAY）之后，下一个请求要重新拨号，
-// 这一步却不带请求的 ctx：tls-client 的 dialTLSHTTP2 传的是 context.Background()，fhttp
-// 的连接池也只是干等拨号结束。整次请求的超时、stallWatch、客户端断开都管不到它；拨号时
-// 它还占着这个客户端的锁，同一个客户端里要新建连接的请求都得等它。tls-client 自带的
-// 拨号器只拿整次请求的超时去限 TCP 连接（不限时的客户端就完全不限），TLS 握手从来不限：
-// 对方连上了却不回话，这个客户端就一直卡死。
-//
-// 所以换成自己的拨号器，两步各自限时，数值同 Go 标准库 http.DefaultTransport 的拨号、
-// 握手超时：TCP 30 秒连不上算失败；连上后对方 10 秒内一个字节都没回（握手没有回音）就
-// 断开。tls-client 只连 Google 的 https，对方回的第一个字节总是握手。
+// 说明：tls-client v1.14.0 内置的 WithProxyUrl -> newConnectDialer 在 timeout=0（流式请求）时
+// 会执行 rawConn.SetDeadline(time.Now().Add(0)) 导致 CONNECT 立即超时，且内置 SOCKS5 拨号忽略 ctx、
+// 无 TLS 握手首字节超时。因此这里通过 WithProxyDialerFactory 注入带 dialTimeout + handshakeTimeout +
+// Context 取消支持的 proxyTunnelDialer 建立代理隧道，再由 tls-client roundTripper 在隧道之上完成原生的
+// uTLS ClientHello（如 Chrome_146 / Firefox_147）+ ALPN h2 协商 + fhttp/http2 浏览器帧指纹。
+func newProxiedTLSClient(imp, proxyURL string, timeout int, extra ...tls_client.HttpClientOption) (tls_client.HttpClient, error) {
+	idleTimeout := 20 * time.Second
+	opts := append([]tls_client.HttpClientOption{
+		tls_client.WithTimeoutSeconds(timeout),
+		tls_client.WithClientProfile(resolveProfile(imp)),
+		tls_client.WithNotFollowRedirects(),
+		tls_client.WithDisableHttp3(),
+		tls_client.WithTransportOptions(&tls_client.TransportOptions{
+			IdleConnTimeout:     &idleTimeout,
+			MaxIdleConns:        100,
+			MaxIdleConnsPerHost: 20,
+		}),
+		tls_client.WithProxyDialerFactory(newProxyTLSDialerFactory(proxyURL)),
+	}, extra...)
+	return tls_client.NewHttpClient(tls_client.NewNoopLogger(), opts...)
+}
+
+// ─── tls-client 拨号（直连 & HTTP/HTTPS/SOCKS5 代理隧道） ────────────────────────
+
 var (
 	dialTimeout      = 30 * time.Second
 	handshakeTimeout = 10 * time.Second
 )
 
-// newTLSDialer 当 tls-client 的 ProxyDialerFactory 用。我们不给 tls-client 配代理（走代理
-// 用 stdlib，见下），它就只管直连，tls-client 传进来的参数都用不上。
 func newTLSDialer(string, time.Duration, *net.TCPAddr, fhttp.Header, tls_client.Logger) (proxy.ContextDialer, error) {
 	return tlsDialer{}, nil
 }
@@ -139,8 +192,167 @@ func (tlsDialer) DialContext(ctx context.Context, network, addr string) (net.Con
 	if err != nil {
 		return nil, err
 	}
-	conn.SetReadDeadline(time.Now().Add(handshakeTimeout))
+	_ = conn.SetReadDeadline(time.Now().Add(handshakeTimeout))
 	return &answeredConn{Conn: conn}, nil
+}
+
+func newProxyTLSDialerFactory(proxyURL string) tls_client.ProxyDialerFactory {
+	trimmed := strings.TrimSpace(proxyURL)
+	return func(_ string, _ time.Duration, _ *net.TCPAddr, connectHeaders fhttp.Header, _ tls_client.Logger) (proxy.ContextDialer, error) {
+		u, err := url.Parse(trimmed)
+		if err != nil || u.Host == "" {
+			return nil, fmt.Errorf("invalid proxy url %q", trimmed)
+		}
+		return &proxyTunnelDialer{
+			proxyURL:       u,
+			connectHeaders: connectHeaders.Clone(),
+		}, nil
+	}
+}
+
+type proxyTunnelDialer struct {
+	proxyURL       *url.URL
+	connectHeaders fhttp.Header
+}
+
+func (d *proxyTunnelDialer) Dial(network, addr string) (net.Conn, error) {
+	return d.DialContext(context.Background(), network, addr)
+}
+
+func (d *proxyTunnelDialer) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	dialCtx := ctx
+	var cancel context.CancelFunc
+	if dialTimeout > 0 {
+		dialCtx, cancel = context.WithTimeout(ctx, dialTimeout)
+		defer cancel()
+	}
+
+	scheme := strings.ToLower(d.proxyURL.Scheme)
+	switch scheme {
+	case "socks5", "socks5h":
+		return d.dialSOCKS5(dialCtx, network, addr)
+	case "http", "https":
+		return d.dialHTTPConnect(dialCtx, addr, scheme == "https")
+	default:
+		return nil, fmt.Errorf("unsupported proxy scheme %q", d.proxyURL.Scheme)
+	}
+}
+
+func (d *proxyTunnelDialer) dialSOCKS5(ctx context.Context, network, addr string) (net.Conn, error) {
+	host := d.proxyURL.Host
+	if d.proxyURL.Port() == "" {
+		host = net.JoinHostPort(d.proxyURL.Hostname(), "1080")
+	}
+	var auth *proxy.Auth
+	if d.proxyURL.User != nil && d.proxyURL.User.Username() != "" {
+		pw, _ := d.proxyURL.User.Password()
+		auth = &proxy.Auth{
+			User:     d.proxyURL.User.Username(),
+			Password: pw,
+		}
+	}
+	base := &net.Dialer{Timeout: dialTimeout}
+	sd, err := proxy.SOCKS5("tcp", host, auth, base)
+	if err != nil {
+		return nil, fmt.Errorf("socks5 dialer init failed: %w", err)
+	}
+	var conn net.Conn
+	if cd, ok := sd.(proxy.ContextDialer); ok {
+		conn, err = cd.DialContext(ctx, network, addr)
+	} else {
+		conn, err = sd.Dial(network, addr)
+	}
+	if err != nil {
+		return nil, err
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(handshakeTimeout))
+	return &answeredConn{Conn: conn}, nil
+}
+
+func (d *proxyTunnelDialer) dialHTTPConnect(ctx context.Context, addr string, tlsProxy bool) (net.Conn, error) {
+	host := d.proxyURL.Host
+	if d.proxyURL.Port() == "" {
+		defPort := "80"
+		if tlsProxy {
+			defPort = "443"
+		}
+		host = net.JoinHostPort(d.proxyURL.Hostname(), defPort)
+	}
+	nd := net.Dialer{Timeout: dialTimeout}
+	rawConn, err := nd.DialContext(ctx, "tcp", host)
+	if err != nil {
+		return nil, err
+	}
+	if tlsProxy {
+		tlsConn := tls.Client(rawConn, &tls.Config{
+			ServerName: d.proxyURL.Hostname(),
+			NextProtos: []string{"http/1.1"},
+		})
+		if err := tlsConn.HandshakeContext(ctx); err != nil {
+			_ = rawConn.Close()
+			return nil, err
+		}
+		rawConn = tlsConn
+	}
+
+	if dialTimeout > 0 {
+		_ = rawConn.SetDeadline(time.Now().Add(dialTimeout))
+	}
+	req := &http.Request{
+		Method: http.MethodConnect,
+		URL:    &url.URL{Opaque: addr},
+		Host:   addr,
+		Header: make(http.Header),
+	}
+	for k, vv := range d.connectHeaders {
+		for _, v := range vv {
+			req.Header.Add(k, v)
+		}
+	}
+	if req.Header.Get("User-Agent") == "" {
+		req.Header.Set("User-Agent", currentBrowserUA())
+	}
+	if d.proxyURL.User != nil && d.proxyURL.User.Username() != "" {
+		pw, _ := d.proxyURL.User.Password()
+		basic := base64.StdEncoding.EncodeToString([]byte(d.proxyURL.User.Username() + ":" + pw))
+		req.Header.Set("Proxy-Authorization", "Basic "+basic)
+	}
+
+	if err := req.Write(rawConn); err != nil {
+		_ = rawConn.Close()
+		return nil, err
+	}
+	br := bufio.NewReader(rawConn)
+	resp, err := http.ReadResponse(br, req)
+	if err != nil {
+		_ = rawConn.Close()
+		return nil, err
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		_ = rawConn.Close()
+		return nil, fmt.Errorf("proxy CONNECT %s returned HTTP %d (%s)", addr, resp.StatusCode, resp.Status)
+	}
+
+	_ = rawConn.SetDeadline(time.Time{})
+	_ = rawConn.SetReadDeadline(time.Now().Add(handshakeTimeout))
+	var tunnel net.Conn = rawConn
+	if br.Buffered() > 0 {
+		tunnel = &bufferedConn{Conn: rawConn, r: br}
+	}
+	return &answeredConn{Conn: tunnel}, nil
+}
+
+type bufferedConn struct {
+	net.Conn
+	r *bufio.Reader
+}
+
+func (c *bufferedConn) Read(p []byte) (int, error) {
+	return c.r.Read(p)
 }
 
 // answeredConn 在对方头一回回话时撤掉拨号时设的读超时，之后这条连接怎么用都不再限时。
@@ -152,34 +364,206 @@ type answeredConn struct {
 func (c *answeredConn) Read(p []byte) (int, error) {
 	n, err := c.Conn.Read(p)
 	if n > 0 {
-		c.once.Do(func() { c.Conn.SetReadDeadline(time.Time{}) })
+		c.once.Do(func() { _ = c.Conn.SetReadDeadline(time.Time{}) })
 	}
 	return n, err
 }
 
-// ─── Stdlib HTTP client for proxied requests ─────────────────────────────────
-//
-// 走代理时改用 stdlib 而不是 tls-client，因为：
-// 1. stdlib 的 http.ProxyURL 原生支持 socks5:// / socks5h:// / http:// / https://，
-//    已知能过我们手头的代理。
-// 2. tls-client 自带的 SOCKS 实现在某些代理端会 EOF（已实测）。
-//
-// 代价要写清楚：走代理时 Google 看到的是**我们自己的 TLS 指纹**，即 Go 标准库的，
-// 不是 Chrome 146 的。HTTP CONNECT 只建隧道，TLS 是我们跟目标端到端握的。
-// JA3 回显实测：stdlib 直连和过代理是同一个 JA3（03117a8e…），而同一个代理下换成
-// tls-client 就变成另一个（2d25c563…）——两条判据都说明代理不介入 TLS。
-//
-// 但这不构成换回 tls-client 的理由：同时起跑的对照里 tls-client Chrome_146 打到
-// 111 次被拦、Go stdlib 103 次，差 8 次；而同配置换个出口的方差能到 36%
-// （151 vs 111）。指纹差异真实存在，对封禁阈值没有可观测影响。
-//
-// 不走代理时仍然用 getTLSClient（保留 utls/chrome146 真指纹优势）。
+// ─── Proxied HTTP client bridged onto tls-client (uTLS + HTTP/2) ─────────────
 
 var (
-	stdlibClientCache sync.Map // proxyURL|超时秒数 -> *http.Client
+	// stdlibClientCache 按 (impersonate, proxyURL, timeout) 缓存 *http.Client；
+	// 同时兼容老单测按 "proxyURL|timeout" 预置自定义 mock *http.Client 的路径。
+	stdlibClientCache sync.Map
 )
 
-// getStdlibClient returns an http.Client routed through proxyURL.
+type proxiedTLSRoundTripper struct {
+	imp      string
+	proxyURL string
+	timeout  int
+
+	plainOnce sync.Once
+	plainTr   *http.Transport
+}
+
+func (rt *proxiedTLSRoundTripper) plainHTTPTransport() *http.Transport {
+	rt.plainOnce.Do(func() {
+		tr := &http.Transport{
+			TLSHandshakeTimeout:   handshakeTimeout,
+			MaxIdleConns:          32,
+			MaxIdleConnsPerHost:   8,
+			IdleConnTimeout:       20 * time.Second,
+			ExpectContinueTimeout: 1 * time.Second,
+			ForceAttemptHTTP2:     false,
+		}
+		if u, err := url.Parse(rt.proxyURL); err == nil {
+			tr.Proxy = http.ProxyURL(u)
+		}
+		rt.plainTr = tr
+	})
+	return rt.plainTr
+}
+
+func (rt *proxiedTLSRoundTripper) CloseIdleConnections() {
+	key := proxyClientCacheKey(rt.imp, rt.proxyURL, rt.timeout)
+	clientCacheMu.RLock()
+	tc, ok := proxyTLSClientCache[key]
+	clientCacheMu.RUnlock()
+	if ok && tc != nil {
+		tc.CloseIdleConnections()
+	}
+	if rt.plainTr != nil {
+		rt.plainTr.CloseIdleConnections()
+	}
+}
+
+func (rt *proxiedTLSRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req == nil || req.URL == nil {
+		return nil, errors.New("nil request or URL")
+	}
+	if err := req.Context().Err(); err != nil {
+		if req.Body != nil {
+			_ = req.Body.Close()
+		}
+		return nil, err
+	}
+
+	// 本地单测里发往明文 http:// 目标（无 TLS 握手场景，如 mock HTTP 正向代理）走明文代理传输层；
+	// 所有真实 https:// 上游流量（Google / Gemini / Accounts / Upload）一律走 tls-client uTLS + ALPN H2。
+	if strings.EqualFold(req.URL.Scheme, "http") {
+		return rt.plainHTTPTransport().RoundTrip(req)
+	}
+
+	tc, err := proxiedTLSClientWithin(rt.imp, rt.proxyURL, rt.timeout)
+	if err != nil {
+		if req.Body != nil {
+			_ = req.Body.Close()
+		}
+		return nil, err
+	}
+
+	var body io.Reader
+	if req.Body != nil && req.Body != http.NoBody {
+		body = req.Body
+	}
+	freq, err := fhttp.NewRequestWithContext(req.Context(), req.Method, req.URL.String(), body)
+	if err != nil {
+		if req.Body != nil {
+			_ = req.Body.Close()
+		}
+		return nil, err
+	}
+	for k, vv := range req.Header {
+		cp := make([]string, len(vv))
+		copy(cp, vv)
+		freq.Header[k] = cp
+	}
+	freq.ContentLength = req.ContentLength
+	if req.Host != "" {
+		freq.Host = req.Host
+	}
+
+	fresp, err := tc.Do(freq)
+	if req.Body != nil {
+		_ = req.Body.Close()
+	}
+	if err != nil {
+		if ctxErr := req.Context().Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		// tc.Do 已由 fhttp.Client 包过一层 *url.Error；RoundTrip 必须解包返回底层错误，
+		// 由外层 stdlib http.Client.Do 统一包装单层 *url.Error，防止双层嵌套导致 URL query 脱敏遗漏。
+		var ue *url.Error
+		if errors.As(err, &ue) && ue.Err != nil {
+			return nil, ue.Err
+		}
+		return nil, err
+	}
+
+	hdr := make(http.Header, len(fresp.Header))
+	for k, vv := range fresp.Header {
+		if strings.HasPrefix(k, ":") {
+			continue
+		}
+		cp := make([]string, len(vv))
+		copy(cp, vv)
+		hdr[k] = cp
+	}
+
+	proto := fresp.Proto
+	major, minor := fresp.ProtoMajor, fresp.ProtoMinor
+	if proto == "" {
+		proto, major, minor = "HTTP/2.0", 2, 0
+	}
+
+	return &http.Response{
+		Status:           fresp.Status,
+		StatusCode:       fresp.StatusCode,
+		Proto:            proto,
+		ProtoMajor:       major,
+		ProtoMinor:       minor,
+		Header:           hdr,
+		Body:             newContextBoundBody(req.Context(), fresp.Body),
+		ContentLength:    fresp.ContentLength,
+		TransferEncoding: fresp.TransferEncoding,
+		Uncompressed:     fresp.Uncompressed,
+		Request:          req,
+	}, nil
+}
+
+// contextBoundBody 将流式响应体与请求 Context 绑定：
+// 一旦客户端断开或超时触发 ctx.Done()，立即通过 context.AfterFunc 关闭底层 H2/TCP 流唤醒阻塞的 Read；
+// 正常读完 Close() 时注销回调，确保零 goroutine 与零闭包泄漏。
+type contextBoundBody struct {
+	ctx       context.Context
+	body      io.ReadCloser
+	stopAfter func() bool
+	closeOnce sync.Once
+	closeErr  error
+}
+
+func newContextBoundBody(ctx context.Context, body io.ReadCloser) io.ReadCloser {
+	if body == nil {
+		return http.NoBody
+	}
+	if ctx == nil || ctx.Done() == nil {
+		return body
+	}
+	cb := &contextBoundBody{
+		ctx:  ctx,
+		body: body,
+	}
+	cb.stopAfter = context.AfterFunc(ctx, func() {
+		_ = cb.closeBody()
+	})
+	return cb
+}
+
+func (b *contextBoundBody) Read(p []byte) (int, error) {
+	n, err := b.body.Read(p)
+	if err != nil && b.ctx != nil {
+		if ctxErr := b.ctx.Err(); ctxErr != nil {
+			return n, ctxErr
+		}
+	}
+	return n, err
+}
+
+func (b *contextBoundBody) closeBody() error {
+	b.closeOnce.Do(func() {
+		b.closeErr = b.body.Close()
+	})
+	return b.closeErr
+}
+
+func (b *contextBoundBody) Close() error {
+	if b.stopAfter != nil {
+		b.stopAfter()
+	}
+	return b.closeBody()
+}
+
+// getStdlibClient returns an *http.Client routed through proxyURL (backed by tls-client uTLS + H2 for HTTPS).
 // proxyURL must not be empty (caller checks).
 func getStdlibClient(proxyURL string) *http.Client {
 	return stdlibClientWithin(proxyURL, rtCfg().RequestTimeout)
@@ -190,50 +574,40 @@ func getStdlibStreamClient(proxyURL string) *http.Client {
 	return stdlibClientWithin(proxyURL, 0)
 }
 
-// stdlibClientWithin 是走 proxyURL、整次请求限时 timeout 秒（0 = 不限）的 http.Client。
+// stdlibClientWithin 是走 proxyURL、整次请求限时 timeout 秒（0 = 不限）的 *http.Client。
+// 缓存键按 (impersonate, proxyURL, timeout) 复用，防止指纹切换错位与连接泄漏。
 func stdlibClientWithin(proxyURL string, timeout int) *http.Client {
-	// 同 getTLSClient：超时进 key，面板改超时后换新客户端。
-	key := fmt.Sprintf("%s|%d", proxyURL, timeout)
+	legacyKey := fmt.Sprintf("%s|%d", proxyURL, timeout)
+	if injected, ok := stdlibClientCache.Load(legacyKey); ok {
+		if hc, ok := injected.(*http.Client); ok {
+			if _, isManaged := hc.Transport.(*proxiedTLSRoundTripper); !isManaged {
+				return hc
+			}
+		}
+	}
+
+	imp := effectiveImpersonate()
+	key := proxyClientCacheKey(imp, proxyURL, timeout)
 	if cached, ok := stdlibClientCache.Load(key); ok {
 		return cached.(*http.Client)
 	}
-	t := &http.Transport{
-		// 跟 Google 的 TLS 握手限时，同 tlsDialer：对话请求不限整次时长，握手没回音时
-		// 不必等满 stallWatch 的上限。连代理那步不另外限：配了 DialContext，Transport 会
-		// 悄悄关掉 HTTP/2；它本来就带着请求的 ctx，stallWatch 管得到。
-		TLSHandshakeTimeout:   handshakeTimeout,
-		MaxIdleConns:          100,
-		MaxIdleConnsPerHost:   20,
-		IdleConnTimeout:       20 * time.Second,
-		ExpectContinueTimeout: 1 * time.Second,
-		DisableCompression:    false,
-		// 走代理时不强求 HTTP/2，部分代理不支持。
-		ForceAttemptHTTP2: false,
-	}
-	if u, err := url.Parse(proxyURL); err == nil {
-		t.Proxy = http.ProxyURL(u)
-	}
 	c := &http.Client{
-		Timeout:   time.Duration(timeout) * time.Second,
-		Transport: t,
-		// 跟 tls-client 一致：不自动跟随重定向（302 是诊断信号）
+		Timeout: time.Duration(timeout) * time.Second,
+		Transport: &proxiedTLSRoundTripper{
+			imp:      imp,
+			proxyURL: strings.TrimSpace(proxyURL),
+			timeout:  timeout,
+		},
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
 	}
-	stdlibClientCache.Store(key, c)
-	return c
+	actual, _ := stdlibClientCache.LoadOrStore(key, c)
+	return actual.(*http.Client)
 }
 
-// loadCookie reads the cookie file (Netscape one-line format or JSON).
 // loadCookie 返回 (cookie 串, SAPISID)。只有旁路探测在用 —— 正式请求那条路
 // 在 streamGenerate 里自己挑号，因为它还要挨个换号和绑定出口。
-//
-// cookie 只有 cookie 池一个来源：挑一个 enabled 账号（最久未用优先，自动轮转
-// 分散单 IP 上限）。池空 = 匿名。原来那条「池空回落单 cookie」的路径已经取消，
-// 它的值在启动时被 seedCookiesFromConfig 并进池子了。
-//
-// 第三个返回值是池里那条记录的 ID，请求结束后拿它调 markCookieByStatus 回写健康度。
 func loadCookie() (cookie, sapisid string) {
 	if a, ok := pickCookieAccount(); ok {
 		return a.Cookie, extractSAPISID(a.Cookie)
@@ -258,16 +632,9 @@ func makeSAPISIDHash(sapisid string) string {
 // ChromeUA 是 Chrome 146 的真实 UA，也是模板：currentBrowserUA 把 146 换成 chromeMajor()。
 const ChromeUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36"
 
-// FirefoxUA 是走 Firefox/Zen 指纹时的 UA 模板。版本号对齐底层 TLS profile（tls-client 的
-// Firefox_147），不报更高的 157——UA 报的大版本跟 TLS 握手指纹对不上反而更可疑。
+// FirefoxUA 是走 Firefox/Zen 指纹时的 UA 模板。版本号对齐底层 TLS profile（tls-client 的 Firefox_147）。
 const FirefoxUA = "Mozilla/5.0 (X11; Linux x86_64; rv:147.0) Gecko/20100101 Firefox/147.0"
 
-// isFirefoxProfile 判断这次该不该走 Firefox 指纹。两个来源，任一成立即是：
-//  1. firefox_fingerprint 实验开关打开（设置页里显式 opt-in，见 config.go）；
-//  2. impersonate 字符串本身就填成了 firefox*/zen（老用法，向后兼容）。
-//
-// TLS profile（getTLSClient→effectiveImpersonate）和应用层 header（applyBrowserHeaders）
-// 认的是同一个判据，两层不会错位成「Firefox UA + Chrome 握手」。
 func isFirefoxProfile() bool {
 	if rtCfg().FirefoxFingerprint {
 		return true
@@ -276,8 +643,6 @@ func isFirefoxProfile() bool {
 	return strings.HasPrefix(p, "firefox") || p == "zen"
 }
 
-// effectiveImpersonate 是真正拿去 resolveProfile 的指纹名。开着 Firefox 实验开关时强制
-// firefox_147（跟 FirefoxUA 的大版本对齐），否则用用户配的 impersonate（默认 chrome_146）。
 func effectiveImpersonate() string {
 	if rtCfg().FirefoxFingerprint {
 		return "firefox_147"
@@ -285,9 +650,6 @@ func effectiveImpersonate() string {
 	return rtCfg().Impersonate
 }
 
-// chromeMajor 是 TLS 指纹实际用的 Chrome 大版本，直接读 tls-client profile 的名字（"Chrome-133"）。
-// 跟 resolveProfile 是同一个来源：impersonate 填了表里没有的名字（如 chrome_157）会落到 146，
-// 这里也跟着报 146，UA / Sec-CH-UA 不会报一个握手里没有的版本。非 Chrome profile 返回 "146"。
 func chromeMajor() string {
 	s := resolveProfile(effectiveImpersonate()).GetClientHelloStr()
 	if v, ok := strings.CutPrefix(s, "Chrome-"); ok && v != "" {
@@ -303,13 +665,10 @@ func currentBrowserUA() string {
 	return strings.Replace(ChromeUA, "Chrome/146.", "Chrome/"+chromeMajor()+".", 1)
 }
 
-// applyChromeHeaders 给 stdlib 请求填上应用层 header（根据 impersonate 配置自动适配 Chrome 或 Firefox）。
 func applyChromeHeaders(req *http.Request) {
 	applyBrowserHeaders(req)
 }
 
-// chromeClientHints 是 Chrome 指纹下要带的三个 Sec-CH-UA 头；Firefox 不发这组。版本跟 chromeMajor。
-// GREASE 那一项（"Not?A_Brand";v="24"）真 Chrome 每个版本不一样，这里没按版本细分。
 func chromeClientHints() map[string]string {
 	v := chromeMajor()
 	return map[string]string{
@@ -319,10 +678,6 @@ func chromeClientHints() map[string]string {
 	}
 }
 
-// fetchSite 按目标主机算 Sec-Fetch-Site：所有请求都假定由 gemini.google.com 页面发起。
-// 浏览器的规则是同源 same-origin、同一可注册域（google.com）same-site、其余 cross-site。
-// 以前一律写 same-origin，发往 accounts / clients6（同站）和 lh3.googleusercontent.com、
-// content-push.googleapis.com、用户给的外部图片（跨站）的请求都跟真浏览器对不上。
 func fetchSite(host string) string {
 	host = strings.ToLower(host)
 	switch {
@@ -335,8 +690,6 @@ func fetchSite(host string) string {
 	}
 }
 
-// writeBrowserHeaders 是浏览器应用层 header 的唯一来源，stdlib 和 fhttp 两种请求都经它写入，
-// 两条传输路径不会再各写一份、改一处漏一处。host 是请求的目标主机，用来算 Sec-Fetch-Site。
 func writeBrowserHeaders(host string, set func(k, v string), del func(k string)) {
 	set("User-Agent", currentBrowserUA())
 	if isFirefoxProfile() {
@@ -353,12 +706,10 @@ func writeBrowserHeaders(host string, set func(k, v string), del func(k string))
 	set("Sec-Fetch-Site", fetchSite(host))
 }
 
-// applyBrowserHeaders 给 stdlib 请求填上对应 impersonate 配置的应用层 header。
 func applyBrowserHeaders(req *http.Request) {
 	writeBrowserHeaders(req.URL.Hostname(), req.Header.Set, req.Header.Del)
 }
 
-// applyBrowserFHeaders 给 fhttp (tls-client 直连) 请求填上对应 impersonate 配置的应用层 header。
 func applyBrowserFHeaders(req *fhttp.Request) {
 	writeBrowserHeaders(req.URL.Hostname(), req.Header.Set, req.Header.Del)
 }

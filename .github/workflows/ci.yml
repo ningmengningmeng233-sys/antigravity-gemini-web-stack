@@ -89,7 +89,7 @@ jobs:
                 assert b"\r\n" not in raw, f"CRLF detected in {fp}"
                 subprocess.run(["bash", "-n", str(fp)], check=True)
 
-            for py_fp in (root / "scripts" / "docker-entrypoint.py", root / "tools" / "bootstrap-stack.py"):
+            for py_fp in sorted((root / "tools").glob("*.py")) + [root / "scripts" / "docker-entrypoint.py"]:
                 subprocess.run([sys.executable, "-m", "py_compile", str(py_fp)], check=True)
 
             for yml_fp in (
@@ -122,3 +122,21 @@ jobs:
                 raise SystemExit(1)
             print(f"Gate OK: {len(sh_files)} shell scripts (LF+bash -n), 3 YAML files, {len(files_map)} files privacy-clean.")
           PY
+
+      - name: PowerShell script syntax gate
+        shell: pwsh
+        run: |
+          $psFiles = @(
+            "scripts/install.ps1",
+            "scripts/build-gateway.ps1"
+          )
+          foreach ($f in $psFiles) {
+            $tokens = $null
+            $errors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $f), [ref]$tokens, [ref]$errors)
+            if ($errors -and $errors.Count -gt 0) {
+              $errors | ForEach-Object { Write-Error "$($f):$($_.Extent.StartLineNumber): $($_.Message)" }
+              exit 1
+            }
+          }
+          Write-Host "PS1 syntax OK: $($psFiles -join ', ')"

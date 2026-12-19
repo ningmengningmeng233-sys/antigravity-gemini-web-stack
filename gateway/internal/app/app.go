@@ -154,7 +154,7 @@ func Run() {
 // buildHTTPMux 构建完整的 HTTP 路由表（供 Run 与端到端路由鉴权单测共用）。
 func buildHTTPMux() *http.ServeMux {
 	mux := http.NewServeMux()
-	mux.HandleFunc("/v1/models", requireAPIKey(func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/v1/models", withRequestID(requireAPIKey(func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method {
 		case "OPTIONS":
 			handleOptions(w, r)
@@ -163,8 +163,8 @@ func buildHTTPMux() *http.ServeMux {
 		default:
 			writeJSON(w, 405, map[string]string{"error": "method not allowed"})
 		}
-	}))
-	mux.HandleFunc("/v1/chat/completions", requireAPIKey(func(w http.ResponseWriter, r *http.Request) {
+	})))
+	mux.HandleFunc("/v1/chat/completions", withRequestID(requireAPIKey(func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method {
 		case "OPTIONS":
 			handleOptions(w, r)
@@ -173,8 +173,10 @@ func buildHTTPMux() *http.ServeMux {
 		default:
 			writeJSON(w, 405, map[string]string{"error": "method not allowed"})
 		}
-	}))
-	mux.HandleFunc("/v1/responses", requireAPIKey(func(w http.ResponseWriter, r *http.Request) {
+	})))
+	// Anthropic 原生 Messages API（POST /v1/messages），支持 x-api-key 与 Bearer 鉴权。
+	mux.HandleFunc("/v1/messages", handleAnthropicRoute)
+	mux.HandleFunc("/v1/responses", withRequestID(requireAPIKey(func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method {
 		case "OPTIONS":
 			handleOptions(w, r)
@@ -183,15 +185,15 @@ func buildHTTPMux() *http.ServeMux {
 		default:
 			writeJSON(w, 405, map[string]string{"error": "method not allowed"})
 		}
-	}))
+	})))
 	// /v1/videos —— OpenAI(Sora) 形状的异步视频生成。POST 建任务，GET 轮询，GET .../content 下 MP4。
-	mux.HandleFunc("/v1/videos", requireAPIKey(handleCreateVideo))
-	mux.HandleFunc("/v1/videos/", requireAPIKey(handleVideoItem))
+	mux.HandleFunc("/v1/videos", withRequestID(requireAPIKey(handleCreateVideo)))
+	mux.HandleFunc("/v1/videos/", withRequestID(requireAPIKey(handleVideoItem)))
 	// Google 原生 Gemini API 形状（/v1beta/models/{model}:generateContent 等），给 Google SDK
 	// 和网关的 Google provider 用。翻译层在 gemini_api.go，底下跟 OpenAI 接口同一条链。
-	mux.HandleFunc("/v1beta/models", requireAPIKey(handleGeminiModels))
-	mux.HandleFunc("/v1beta/models/", requireAPIKey(handleGeminiModelItem))
-	mux.HandleFunc("/v1/models/", requireAPIKey(handleV1GeminiAction)) // google-genai 3.x 默认走 v1
+	mux.HandleFunc("/v1beta/models", withRequestID(requireAPIKey(handleGeminiModels)))
+	mux.HandleFunc("/v1beta/models/", withRequestID(requireAPIKey(handleGeminiModelItem)))
+	mux.HandleFunc("/v1/models/", withRequestID(requireAPIKey(handleV1GeminiAction))) // google-genai 3.x 默认走 v1
 	// MCP over HTTP（Streamable HTTP）：跟 OpenAI 接口同进程同端口，暴露 web_search。
 	// 用同一把 API key 鉴权，客户端配 Authorization: Bearer <key> 连这个 URL。
 	mux.HandleFunc("/mcp", requireAPIKey(handleMCPHTTP))
@@ -226,6 +228,7 @@ func buildHTTPMux() *http.ServeMux {
 		mux.HandleFunc("/admin/api/test", requireAuth(handleAdminTest))
 		mux.HandleFunc("/admin/api/video-quota", requireAuth(handleAdminVideoQuota))
 		mux.HandleFunc("/admin/api/quota", requireAuth(handleAdminQuota))
+		mux.HandleFunc("/admin/api/drift", requireAuth(handleAdminDrift))
 		mux.HandleFunc("/admin/api/logs", requireAuth(handleAdminLogs))
 	}
 	return mux

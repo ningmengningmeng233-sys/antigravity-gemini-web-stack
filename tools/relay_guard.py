@@ -1,5 +1,7 @@
 """WO-04 tool-call reliability guard, contract validator, and bounded SSE hold-window engine.
 
+FROZEN (v4.0.0): Read-only tool classification delegates strictly to
+`relay_budget.is_whitelisted_readonly_tool`; do not add new heuristic regexes.
 Pure Python standard library, zero network/file I/O, zero machine-specific paths.
 Never duplicates the gateway's 1.3 KB tool prompt or fence parser.
 """
@@ -7,14 +9,17 @@ from __future__ import annotations
 
 import codecs
 import copy
+import importlib.util
 import json
 import math
 import queue
 import re
+import sys
 import threading
 import time
 import urllib.parse
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Callable
 
 # Short anchor text specified by v2 WO-04 (UTF-8 = 111 B < 150 B; default anchor=False).
@@ -59,27 +64,21 @@ PRESERVE_SIGNALS = frozenset({
     SIG_PRESERVE_POLICY,
 })
 
-# Tool safety classification tokens (conservative: unknown or mixed side-effect tools are NOT read-only)
-_WRITE_OR_EFFECT_TOKENS = (
-    "write", "edit", "replace", "patch", "delete", "remove", "unlink", "rmdir", "mkdir",
-    "create", "append", "save", "move", "rename", "chmod", "chown", "copy", "truncate",
-    "exec", "execute", "run", "shell", "bash", "cmd", "command", "terminal", "powershell",
-    "send", "post", "email", "mail", "message", "notify", "webhook", "publish", "deploy",
-    "commit", "push", "merge", "rebase", "approve", "grant", "revoke", "install", "uninstall",
-    "kill", "stop", "restart", "start", "spawn", "modify", "update", "insert", "drop",
-    "set_", "put_", "del_", "rm_", "mv_", "cp_",
-)
-_READ_ONLY_TOKENS = (
-    "read", "list", "ls", "dir", "view", "get", "cat", "head", "tail", "stat",
-    "find", "search", "grep", "glob", "scan", "inspect", "check", "verify", "describe",
-    "outline", "show", "query", "lookup", "fetch_local", "tree", "count", "diff_read",
-)
-_WRITE_DESC_RE = re.compile(
-    r"\b(write|edit|modify|replace|delete|remove|create|overwrite|execute|run command|shell|terminal|"
-    r"send email|send message|publish|deploy|approve|mutate|side effect)\b|"
-    r"(写入|修改|编辑|替换|删除|创建|覆盖|执行命令|终端|发送消息|发邮件|审批|提交修改)",
-    re.IGNORECASE,
-)
+# Read-only tool classification is frozen and delegated to relay_budget.is_whitelisted_readonly_tool.
+def _load_relay_budget_module():
+    mod = sys.modules.get("relay_budget")
+    if mod is not None and hasattr(mod, "is_whitelisted_readonly_tool"):
+        return mod
+    mod_path = Path(__file__).resolve().parent / "relay_budget.py"
+    if not mod_path.is_file():
+        return None
+    spec = importlib.util.spec_from_file_location("relay_budget", mod_path)
+    if spec is None or spec.loader is None:
+        return None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["relay_budget"] = mod
+    spec.loader.exec_module(mod)
+    return mod
 
 # Regexes for text signal classification (general semantic patterns; never hardcoded to test IDs)
 _CHIP_PATH_RE = re.compile(r"^/immersive_entry_chip/[0-9]+$")
@@ -302,45 +301,16 @@ def _normalize_guard_tool_name(name: str) -> str:
 
 
 def is_tool_spec_read_only(spec: Any) -> bool:
-    """Conservatively classify whether one OpenAI tool specification is strictly read-only."""
+    """Delegate read-only tool classification to `relay_budget.is_whitelisted_readonly_tool`."""
     if not isinstance(spec, dict):
         return False
     raw_name = _tool_name_from_spec(spec)
-    norm_name = _normalize_guard_tool_name(raw_name)
-    if not norm_name:
+    if not raw_name:
         return False
-    tokens = [tok for tok in norm_name.split("_") if tok]
-    # Any write/exec/side-effect token in normalized name disqualifies read-only immediately
-    if any(tok in _WRITE_OR_EFFECT_TOKENS for tok in tokens) or any(
-        tok in norm_name for tok in ("write", "edit", "delete", "remove", "patch", "exec", "shell", "terminal", "deploy", "commit", "push")
-    ):
+    rb = _load_relay_budget_module()
+    if rb is None or not hasattr(rb, "is_whitelisted_readonly_tool"):
         return False
-
-    # Respect explicit annotations
-    ann = spec.get("annotations")
-    if isinstance(ann, dict):
-        if ann.get("destructiveHint") is True:
-            return False
-        if ann.get("readOnlyHint") is False:
-            return False
-        if ann.get("readOnlyHint") is True:
-            return True
-    if spec.get("read_only") is False:
-        return False
-    if spec.get("read_only") is True:
-        return True
-
-    fn = spec.get("function") if isinstance(spec.get("function"), dict) else spec
-    desc = str(fn.get("description") or "")
-    if desc and _WRITE_DESC_RE.search(desc):
-        return False
-
-    # Require positive read-only evidence in normalized tokens or explicit "(read-only)" description
-    if any(tok in _READ_ONLY_TOKENS for tok in tokens):
-        return True
-    if re.search(r"\bread[- ]?only\b|只读", desc, re.IGNORECASE):
-        return True
-    return False
+    return bool(rb.is_whitelisted_readonly_tool(raw_name, {raw_name: spec}))
 
 
 def _extract_last_user_text(messages: Any) -> str:

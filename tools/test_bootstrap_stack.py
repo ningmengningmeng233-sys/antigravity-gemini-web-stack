@@ -110,8 +110,20 @@ def test_sync_gateway_aligns_api_key_and_applies_tuning(tmp_path: Path):
         assert state["config"]["strict_model"] is True
         assert state["config"]["auto_delete_conversation"] is True
         assert state["config"]["per_ip_rph"] == 1200
+        assert state["config"]["strict_proxy_binding"] is True
+        assert state["config"]["ext_sync_lease_min"] == 25
         assert state["config"]["custom_preserved"] == "keep-me"
         assert all(h == "Bearer admin-tok-test" for h in state["auth_headers"])
+
+        # Explicit WEBQUOTA_PROXY_STRICT_BINDING=0 overrides strict_proxy_binding
+        res_override = bs.sync_gateway(
+            tmp_path,
+            gateway_base_url=base,
+            apply_tuning=True,
+            environ={"WEBQUOTA_PROXY_STRICT_BINDING": "0"},
+        )
+        assert res_override["ok"] is True
+        assert state["config"]["strict_proxy_binding"] is False
     finally:
         srv.shutdown()
         srv.server_close()
@@ -363,11 +375,44 @@ def test_wo04_artifacts_no_hardcoded_personal_paths_and_lf_shell_scripts():
         assert not re.search(r"[a-z]:[/\\]users[/\\]", text, re.IGNORECASE), f"Hardcoded user path in {fp}"
         assert not re.search(r"[a-z]:[/\\]ai[/\\]", text, re.IGNORECASE), f"Hardcoded local AI drive path in {fp}"
 
-    # Verify stack-config.example.json is valid JSON with proxy.pool schema
+    # Verify stack-config.example.json is valid JSON with proxy.pool schema & v4.0 strict_binding default
     example_cfg = json.loads((REPO_ROOT / "stack-config.example.json").read_text(encoding="utf-8"))
     assert isinstance(example_cfg["proxy"]["pool"], list)
+    assert example_cfg["proxy"]["strict_binding"] is True
     assert "POST /v1/responses" in example_cfg["relay"]["allowed_routes"]
     assert "GET /v1beta/models" in example_cfg["relay"]["allowed_routes"]
+
+    # Verify Dockerfile, docker-compose.yml, install scripts, and build-gateway.sh v4.0 requirements
+    dockerfile_text = (REPO_ROOT / "Dockerfile").read_text(encoding="utf-8")
+    assert "/_relay/health?deep=1" in dockerfile_text
+    assert "/v1/models" in dockerfile_text
+    assert "GATEWAY_ONLY" in dockerfile_text
+
+    compose_text = (REPO_ROOT / "docker-compose.yml").read_text(encoding="utf-8")
+    assert "127.0.0.1:8084:8084" in compose_text
+    assert "127.0.0.1:8083:8083" in compose_text
+    assert "GATEWAY_ONLY" in compose_text
+    assert "WEBQUOTA_PROXY_STRICT_BINDING" in compose_text
+
+    install_sh = (REPO_ROOT / "install.sh").read_text(encoding="utf-8")
+    assert 'VERSION="v4.0.0"' in install_sh
+    assert "--gateway-only" in install_sh
+    assert "--admin-token" not in install_sh
+
+    install_ps1 = (REPO_ROOT / "scripts" / "install.ps1").read_text(encoding="utf-8")
+    assert '$Version = "v4.0.0"' in install_ps1
+    assert "[switch]$GatewayOnly" in install_ps1
+    assert "--admin-token" not in install_ps1
+
+    build_sh = (REPO_ROOT / "scripts" / "build-gateway.sh").read_text(encoding="utf-8")
+    for expected_asset in (
+        "gemini-web2api-go-windows-amd64.exe",
+        "gemini-web2api-go-linux-amd64",
+        "gemini-web2api-go-linux-arm64",
+        "gemini-web2api-go-darwin-amd64",
+        "gemini-web2api-go-darwin-arm64",
+    ):
+        assert expected_asset in build_sh
 
 
 def test_docker_entrypoint_prepare_container_data(tmp_path: Path):
@@ -411,3 +456,293 @@ def test_docker_entrypoint_prepare_container_data(tmp_path: Path):
     assert st_cfg["proxy"]["url"] == "none"
     assert len(st_cfg["proxy"]["pool"]) == 1
     assert st_cfg["proxy"]["pool"][0]["name"] == "host-clash"
+
+
+def _load_entrypoint():
+    ep_path = REPO_ROOT / "scripts" / "docker-entrypoint.py"
+    spec = importlib.util.spec_from_file_location("docker_entrypoint_v40_test", ep_path)
+    assert spec and spec.loader
+    ep = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ep)
+    return ep
+
+
+def test_docker_entrypoint_no_cli_admin_token_and_env_injection(tmp_path: Path):
+    ep = _load_entrypoint()
+    cmd, env = ep.build_gateway_launch(
+        gateway_bin=tmp_path / "gemini-web2api-go",
+        gateway_port=8083,
+        config_path=tmp_path / "config.json",
+        db_path=tmp_path / "gemini.db",
+        proxy_url="",
+        admin_token="adm-secret-xyz",
+        api_key="sk-wq-secret-key-0123456789abcdef",
+        base_env={"PATH": "/usr/bin"},
+    )
+    assert "--admin-token" not in cmd
+    assert "--api-key" not in cmd
+    assert "adm-secret-xyz" not in cmd
+    assert "sk-wq-secret-key-0123456789abcdef" not in cmd
+    assert env["ADMIN_TOKEN"] == "adm-secret-xyz"
+    assert env["API_KEY"] == "sk-wq-secret-key-0123456789abcdef"
+
+
+def test_docker_entrypoint_relay_token_injection_and_override():
+    ep = _load_entrypoint()
+    api_key = "sk-wq-auto-relay-token-0123456789"
+
+    # Non-loopback 0.0.0.0 auto-injects WEBQUOTA_RELAY_TOKEN from api-key.txt
+    rl_env, source = ep.build_relay_env(relay_host="0.0.0.0", api_key=api_key, base_env={"PATH": "/usr/bin"})
+    assert source == "auto_api_key"
+    assert rl_env["WEBQUOTA_RELAY_TOKEN"] == api_key
+
+    # RELAY_CLIENT_TOKEN overrides auto-injected token
+    rl_custom, source_custom = ep.build_relay_env(
+        relay_host="0.0.0.0",
+        api_key=api_key,
+        base_env={"RELAY_CLIENT_TOKEN": "custom-client-secret-999"},
+    )
+    assert source_custom == "custom_token"
+    assert rl_custom["WEBQUOTA_RELAY_TOKEN"] == "custom-client-secret-999"
+
+    # Loopback without explicit token keeps zero-key Lab compatibility
+    rl_loop, source_loop = ep.build_relay_env(relay_host="127.0.0.1", api_key=api_key, base_env={})
+    assert source_loop == "disabled_loopback"
+    assert "WEBQUOTA_RELAY_TOKEN" not in rl_loop
+
+
+def test_docker_entrypoint_gateway_only_bind_and_main_flow(tmp_path: Path, monkeypatch):
+    ep = _load_entrypoint()
+
+    assert ep.resolve_gateway_bind({}) == ("127.0.0.1", 8083, False)
+    assert ep.resolve_gateway_bind({"GATEWAY_ONLY": "1"}) == ("0.0.0.0", 8083, True)
+    assert ep.resolve_gateway_bind({"GATEWAY_ONLY": "true", "PORT": "18083"}) == ("0.0.0.0", 18083, True)
+    assert ep.resolve_gateway_bind({"GATEWAY_ONLY": "1", "GATEWAY_HOST": "127.0.0.1", "GATEWAY_PORT": "9083"}) == (
+        "127.0.0.1",
+        9083,
+        True,
+    )
+
+    app_dir = tmp_path / "app"
+    (app_dir / "tools").mkdir(parents=True)
+    for fname in ("bootstrap-stack.py", "runtime_config.py"):
+        (app_dir / "tools" / fname).write_text((TOOLS_DIR / fname).read_text(encoding="utf-8"), encoding="utf-8")
+    (app_dir / "config.example.json").write_text('{"host": "127.0.0.1"}\n', encoding="utf-8")
+    (app_dir / "stack-config.example.json").write_text(
+        (REPO_ROOT / "stack-config.example.json").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    gw_bin = app_dir / "gemini-web2api-go"
+    gw_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+
+    data_dir = tmp_path / "data"
+    spawned: list[dict[str, object]] = []
+    synced_cmds: list[list[str]] = []
+
+    class FakeProc:
+        def __init__(self, cmd, env):
+            self.pid = 4242
+            self._terminated = False
+            spawned.append({"cmd": list(cmd), "env": dict(env)})
+
+        def poll(self):
+            return 0 if self._terminated else None
+
+        def terminate(self):
+            self._terminated = True
+
+        def kill(self):
+            self._terminated = True
+
+        def wait(self, timeout=None):
+            return 0
+
+    real_run = ep.subprocess.run
+
+    def fake_run(cmd, **kwargs):
+        if len(cmd) >= 3 and "bootstrap-stack.py" in str(cmd[1]):
+            if cmd[2] == "init-files":
+                bs_mod = _load_bootstrap()
+                bs_mod.init_files(Path(cmd[4]))
+                return ep.subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+            if cmd[2] == "sync-gateway":
+                synced_cmds.append(list(cmd))
+                return ep.subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        return real_run(cmd, **kwargs)
+
+    def trigger_stop(_sec):
+        import signal
+        handler = signal.getsignal(signal.SIGINT)
+        if callable(handler):
+            handler(signal.SIGINT, None)
+
+    monkeypatch.setenv("WEBQUOTA_APP_DIR", str(app_dir))
+    monkeypatch.setenv("WEBQUOTA_DATA_DIR", str(data_dir))
+    monkeypatch.setenv("GATEWAY_ONLY", "1")
+    monkeypatch.delenv("GATEWAY_HOST", raising=False)
+    monkeypatch.setattr(ep.subprocess, "Popen", lambda cmd, cwd=None, env=None: FakeProc(cmd, env))
+    monkeypatch.setattr(ep.subprocess, "run", fake_run)
+    monkeypatch.setattr(ep, "_wait_http_or_exit", lambda *args, **kwargs: None)
+    monkeypatch.setattr(ep.time, "sleep", trigger_stop)
+
+    rc = ep.main()
+    assert rc == 0
+    # Only 8083 Go gateway spawned; zero local-relay.py process
+    assert len(spawned) == 1
+    gw_cmd = spawned[0]["cmd"]
+    gw_env = spawned[0]["env"]
+    assert str(gw_bin) in gw_cmd[0]
+    assert "--admin-token" not in gw_cmd
+    assert gw_env["ADMIN_TOKEN"] == (data_dir / "admin-token.txt").read_text(encoding="utf-8").strip()
+    assert gw_env["API_KEY"] == (data_dir / "api-key.txt").read_text(encoding="utf-8").strip()
+    gw_cfg = json.loads((data_dir / "config.json").read_text(encoding="utf-8"))
+    assert gw_cfg["host"] == "0.0.0.0"
+    assert len(synced_cmds) == 1
+    assert "--apply-gateway-tuning" in synced_cmds[0]
+
+
+def test_docker_entrypoint_dual_process_main_flow_and_healthcheck_cmd(tmp_path: Path, monkeypatch):
+    ep = _load_entrypoint()
+
+    app_dir = tmp_path / "app"
+    (app_dir / "tools").mkdir(parents=True)
+    for fname in ("bootstrap-stack.py", "runtime_config.py"):
+        (app_dir / "tools" / fname).write_text((TOOLS_DIR / fname).read_text(encoding="utf-8"), encoding="utf-8")
+    (app_dir / "config.example.json").write_text('{"host": "127.0.0.1"}\n', encoding="utf-8")
+    (app_dir / "stack-config.example.json").write_text(
+        (REPO_ROOT / "stack-config.example.json").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    gw_bin = app_dir / "gemini-web2api-go"
+    gw_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+
+    data_dir = tmp_path / "data"
+    spawned: list[dict[str, object]] = []
+    waited_urls: list[str] = []
+
+    class FakeProc:
+        def __init__(self, cmd, env):
+            self.pid = 5150 + len(spawned)
+            self._terminated = False
+            spawned.append({"cmd": list(cmd), "env": dict(env)})
+
+        def poll(self):
+            return 0 if self._terminated else None
+
+        def terminate(self):
+            self._terminated = True
+
+        def kill(self):
+            self._terminated = True
+
+        def wait(self, timeout=None):
+            return 0
+
+    real_run = ep.subprocess.run
+
+    def fake_run(cmd, **kwargs):
+        if len(cmd) >= 3 and "bootstrap-stack.py" in str(cmd[1]):
+            if cmd[2] == "init-files":
+                bs_mod = _load_bootstrap()
+                bs_mod.init_files(Path(cmd[4]))
+                return ep.subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+            if cmd[2] == "sync-gateway":
+                return ep.subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        return real_run(cmd, **kwargs)
+
+    def trigger_stop(_sec):
+        import signal
+        handler = signal.getsignal(signal.SIGINT)
+        if callable(handler):
+            handler(signal.SIGINT, None)
+
+    monkeypatch.setenv("WEBQUOTA_APP_DIR", str(app_dir))
+    monkeypatch.setenv("WEBQUOTA_DATA_DIR", str(data_dir))
+    monkeypatch.setenv("GATEWAY_ONLY", "0")
+    monkeypatch.setenv("RELAY_HOST", "0.0.0.0")
+    monkeypatch.delenv("GATEWAY_HOST", raising=False)
+    monkeypatch.delenv("RELAY_CLIENT_TOKEN", raising=False)
+    monkeypatch.delenv("WEBQUOTA_RELAY_TOKEN", raising=False)
+    monkeypatch.setattr(ep.subprocess, "Popen", lambda cmd, cwd=None, env=None: FakeProc(cmd, env))
+    monkeypatch.setattr(ep.subprocess, "run", fake_run)
+    monkeypatch.setattr(ep, "_wait_http_or_exit", lambda proc, url, name, **kw: waited_urls.append(url))
+    monkeypatch.setattr(ep.time, "sleep", trigger_stop)
+
+    rc = ep.main()
+    assert rc == 0
+    assert len(spawned) == 2
+    gw_cmd, gw_env = spawned[0]["cmd"], spawned[0]["env"]
+    rl_cmd, rl_env = spawned[1]["cmd"], spawned[1]["env"]
+    assert "--admin-token" not in gw_cmd
+    expected_api_key = (data_dir / "api-key.txt").read_text(encoding="utf-8").strip()
+    assert gw_env["ADMIN_TOKEN"] == (data_dir / "admin-token.txt").read_text(encoding="utf-8").strip()
+    assert gw_env["API_KEY"] == expected_api_key
+    assert "local-relay.py" in rl_cmd[1]
+    assert rl_env["WEBQUOTA_RELAY_TOKEN"] == expected_api_key
+    assert any(u.endswith("/_relay/health?deep=1") for u in waited_urls)
+
+
+def test_dockerfile_healthcheck_cmd(tmp_path: Path):
+    import os
+    import subprocess
+    import sys
+
+    data_dir = tmp_path / "data"
+    data_dir.mkdir(parents=True)
+    expected_api_key = "sk-wq-healthcheck-test-0123456789"
+    (data_dir / "api-key.txt").write_text(expected_api_key + "\n", encoding="utf-8")
+
+    # Validate Dockerfile HEALTHCHECK python3 -c expression executes cleanly against a mock HTTP server
+    dockerfile = (REPO_ROOT / "Dockerfile").read_text(encoding="utf-8")
+    m = re.search(r'CMD \["python3",\s*"-c",\s*"(.*)"\]', dockerfile)
+    assert m, "Dockerfile HEALTHCHECK python3 -c command not found"
+    hc_code = m.group(1).encode("utf-8").decode("unicode_escape")
+
+    seen_reqs: list[tuple[str, str | None]] = []
+
+    class MockHealth(BaseHTTPRequestHandler):
+        def do_GET(self):
+            seen_reqs.append((self.path, self.headers.get("Authorization")))
+            if self.path == "/_relay/health?deep=1":
+                raw = json.dumps({"ok": True, "gateway_ok": True}).encode("utf-8")
+                self.send_response(200)
+            elif self.path == "/v1/models":
+                if self.headers.get("Authorization") != f"Bearer {expected_api_key}":
+                    self.send_response(401)
+                    self.end_headers()
+                    return
+                raw = json.dumps({"data": []}).encode("utf-8")
+                self.send_response(200)
+            else:
+                self.send_response(404)
+                self.end_headers()
+                return
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def log_message(self, *args):
+            pass
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), MockHealth)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        port = str(srv.server_address[1])
+        base_env = os.environ.copy()
+        base_env["WEBQUOTA_DATA_DIR"] = str(data_dir)
+        base_env.pop("API_KEY", None)
+
+        env_dual = dict(base_env, GATEWAY_ONLY="0", RELAY_PORT=port)
+        p_dual = subprocess.run([sys.executable, "-c", hc_code], env=env_dual, check=False)
+        assert p_dual.returncode == 0
+
+        env_gw = dict(base_env, GATEWAY_ONLY="1", GATEWAY_PORT=port)
+        p_gw = subprocess.run([sys.executable, "-c", hc_code], env=env_gw, check=False)
+        assert p_gw.returncode == 0
+
+        assert ("/_relay/health?deep=1", None) in seen_reqs
+        assert ("/v1/models", f"Bearer {expected_api_key}") in seen_reqs
+    finally:
+        srv.shutdown()
+        srv.server_close()

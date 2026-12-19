@@ -280,7 +280,7 @@ func handleAdminRequests(w http.ResponseWriter, r *http.Request) {
 	model := r.URL.Query().Get("model")
 	status := r.URL.Query().Get("status")
 
-	q := `SELECT id, ts, model, COALESCE(upstream_model,''), COALESCE(proxy_id,0), COALESCE(proxy_name,''),
+	q := `SELECT id, ts, COALESCE(request_id,''), model, COALESCE(upstream_model,''), COALESCE(proxy_id,0), COALESCE(proxy_name,''),
         COALESCE(account_id,0), COALESCE(account_label,''),
         status, COALESCE(error,''), COALESCE(ttfb_ms,0), total_ms,
         prompt_chars, response_chars, prompt_tokens, output_tokens,
@@ -308,9 +308,9 @@ func handleAdminRequests(w http.ResponseWriter, r *http.Request) {
 	var list []map[string]interface{}
 	for rows.Next() {
 		var id, ts, proxyID, acctID, ttfb, totalMs int64
-		var model, upstreamModel, proxyName, acctLabel, errStr, endpoint string
+		var reqID, model, upstreamModel, proxyName, acctLabel, errStr, endpoint string
 		var status, promptC, respC, promptT, outT, stream int
-		if err := rows.Scan(&id, &ts, &model, &upstreamModel, &proxyID, &proxyName,
+		if err := rows.Scan(&id, &ts, &reqID, &model, &upstreamModel, &proxyID, &proxyName,
 			&acctID, &acctLabel,
 			&status, &errStr, &ttfb, &totalMs,
 			&promptC, &respC, &promptT, &outT,
@@ -320,6 +320,7 @@ func handleAdminRequests(w http.ResponseWriter, r *http.Request) {
 		list = append(list, map[string]interface{}{
 			"id":             id,
 			"ts":             ts,
+			"request_id":     reqID,
 			"model":          model,
 			"upstream_model": upstreamModel,
 			"proxy_id":       proxyID,
@@ -687,13 +688,25 @@ func handleAdminTest(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, res)
 }
 
+type adminRuntimeConfigView struct {
+	RuntimeConfig
+	ExtSyncLeaseMin int `json:"ext_sync_lease_min"`
+}
+
+func currentAdminConfigView() adminRuntimeConfigView {
+	return adminRuntimeConfigView{
+		RuntimeConfig:   rtCfg(),
+		ExtSyncLeaseMin: extSyncLeaseMin(),
+	}
+}
+
 // handleAdminConfig 读写运行时配置。GET 返回当前值 + 各项允许范围，
 // PUT 校验后立刻生效并持久化到 kv。
 func handleAdminConfig(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
 		writeJSON(w, 200, map[string]interface{}{
-			"config": rtCfg(),
+			"config": currentAdminConfigView(),
 			"models": modelNamesSorted(),
 			// 部署期配置只读展示，改这些要动 docker-compose.yml 并重启
 			"deploy": map[string]interface{}{
@@ -707,16 +720,31 @@ func handleAdminConfig(w http.ResponseWriter, r *http.Request) {
 			},
 		})
 	case http.MethodPut:
-		var next RuntimeConfig
-		if err := json.NewDecoder(r.Body).Decode(&next); err != nil {
+		var payload struct {
+			RuntimeConfig
+			ExtSyncLeaseMin *int `json:"ext_sync_lease_min"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
 			writeJSON(w, 400, map[string]string{"error": "invalid JSON: " + err.Error()})
 			return
 		}
-		if err := saveRuntimeConfig(next); err != nil {
+		if payload.ExtSyncLeaseMin != nil {
+			if err := validateExtSyncLeaseMin(*payload.ExtSyncLeaseMin); err != nil {
+				writeJSON(w, 400, map[string]string{"error": err.Error()})
+				return
+			}
+		}
+		if err := saveRuntimeConfig(payload.RuntimeConfig); err != nil {
 			writeJSON(w, 400, map[string]string{"error": err.Error()})
 			return
 		}
-		writeJSON(w, 200, map[string]interface{}{"ok": true, "config": rtCfg()})
+		if payload.ExtSyncLeaseMin != nil {
+			if err := setExtSyncLeaseMin(*payload.ExtSyncLeaseMin, true); err != nil {
+				writeJSON(w, 400, map[string]string{"error": err.Error()})
+				return
+			}
+		}
+		writeJSON(w, 200, map[string]interface{}{"ok": true, "config": currentAdminConfigView()})
 	default:
 		writeJSON(w, 405, map[string]string{"error": "method not allowed"})
 	}

@@ -3,7 +3,7 @@
 Pure Python 3.10+ stdlib (zero third-party dependencies).
 Subcommands:
   - init-files    : Create missing config.json, stack-config.json, api-key.txt, admin-token.txt.
-  - sync-gateway  : Align api-key.txt with 8083, apply v3.2 tuning, and sync/rebalance proxy.pool.
+  - sync-gateway  : Align api-key.txt with 8083, apply v4.0 tuning, and sync/rebalance proxy.pool.
   - configure-lab : Safely register models, MCP, and web-quota-monitor in Antigravity Lab (Win/macOS/Linux).
 
 Never overwrites existing user credentials or prints secret values.
@@ -59,6 +59,8 @@ RECOMMENDED_GATEWAY_TUNING: dict[str, Any] = {
     "fallback_direct": False,
     "fallback_anon": False,
     "anon_first": False,
+    "strict_proxy_binding": True,
+    "ext_sync_lease_min": 25,
     "retry_attempts": 3,
     "retry_delay_sec": 2,
     "retry_on_timeout": True,
@@ -420,8 +422,13 @@ def sync_gateway(
         current = cfg_resp.get("config", cfg_resp)
         if not isinstance(current, dict):
             raise RuntimeError("Unexpected /admin/api/config payload shape")
+        tuning_overrides = dict(RECOMMENDED_GATEWAY_TUNING)
+        env_map = os.environ if environ is None else environ
+        raw_strict = str(env_map.get("WEBQUOTA_PROXY_STRICT_BINDING") or "").strip()
+        if raw_strict:
+            tuning_overrides["strict_proxy_binding"] = _parse_bool(raw_strict, True)
         merged = dict(current)
-        for k, v in RECOMMENDED_GATEWAY_TUNING.items():
+        for k, v in tuning_overrides.items():
             if merged.get(k) != v:
                 merged[k] = v
                 changed_keys.append(k)

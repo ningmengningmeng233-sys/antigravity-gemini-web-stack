@@ -4,6 +4,33 @@
 
 ---
 
+## [v4.0.0] - 2026-12-19
+
+### 架构里程碑：两大部署模式（纯 Go 单二进制直连 vs Antigravity Lab 完整套件）
+- **模式 A（纯 Go 单二进制极简模式，`--gateway-only` / `-GatewayOnly` / `GATEWAY_ONLY=1`）**：
+  - **Go 8083 原生实现 Anthropic `/v1/messages`**：零 Python、零 Node 依赖，单文件二进制直接原生支持 OpenAI Chat Completions、Anthropic Messages（含 `x-api-key`/`Bearer`、`system` 计费头清洗、`text`/`image`/`document`/`tool_use`/`tool_result`/`thinking` 完整映射、服务端工具过滤、`tool_choice` 四态、延迟提交 SSE 状态机、跨块 `[cite]` 剥离与客户端断开 499 释放）、OpenAI Responses API 与 Google GenAI `/v1beta/models/*` 四大协议及 `/mcp`。
+  - **Go 原生只读上下文预算引擎（`budget.go`）**：内置 27 只读工具白名单 + 55 高危写入/执行词阻断，写时复制 L1 折叠超大工具结果并严格守护原子工具组不变量；588KB 负载实测处理耗时 `< 3ms`；识别 `X-Relay-Budget-Applied: 1` 自动零开销跳过，避免与 8084 重复裁剪。
+- **模式 B（Antigravity Lab 完整套件）**：保留 8084 Python 中转（480KB 三层渐进预算、工具契约观察守卫、多客户端免密聚合）、跨平台看门狗、Chrome Cookie 同步扩展与 Antigravity Lab 侧栏「网页额度监控」插件。
+
+### 账号防风控与出口一致性闭环
+- **阻断代理池直连泄漏**：配置代理池后（即使全节点冷却或禁用），后台轮换与主请求路径一律禁止空代理直连 Google，彻底杜绝真实本机 IP 暴露。
+- **严格出口绑定与真实权重调度**：新增 `strict_proxy_binding` 配置项（模板与初始化默认开启）阻断跨出口漂移；代理池 `weight` 权重在加权路由与 `POST /admin/api/proxies/rebalance` 中按 `boundCount / max(weight, 1)` 精确生效；单号检测不篡改已有 `proxy_id` 绑定；删除代理自动清理健康快照。
+- **浏览器单主控保活租约（`ext_sync_lease_min`，默认 25 分钟）**：`sync-extension` 同步 Cookie 后自动建立租约，租约期内 8083 后台轮换主动退让避免双端并发抢刷 `RotateCookies`，到期自动无缝接管；后台轮换新增 `±30%` 随机抖动与 `500~3500ms` 错峰，并保证 `mergeSetCookie` 确定性排序；扩展弹窗新增单主控租约状态展示与 30 分钟去重。
+- **代理链全量升级 uTLS + HTTP/2 浏览器指纹**：所有 HTTP/HTTPS CONNECT 与 SOCKS5 代理隧道统一经由 `tls-client` 发出浏览器 uTLS ClientHello + ALPN HTTP/2 帧指纹，使用 `context.AfterFunc` 绑定流式响应体实现断连零协程泄漏，并解包脱敏底层 URL 错误。
+- **冷却持久化与纯 SQLite 收敛**：新增 `strict_model_cooldowns` 持久化表（重启不丢失 429 冷却状态，`Retry-After >= 1`），`requests` 表幂等迁移 `request_id` 列，移除历史冗余多方言死代码并收敛为纯 SQLite 引擎。
+
+### 全链路可观测、帧漂移哨兵与中转安全加固
+- **端到端 `X-Request-ID` 贯穿**：四大协议全链路透传或自动生成 `X-Request-ID`，同步写入响应头、8084 `relay-observe.jsonl`（`rid`）与 8083 `gemini.db`（`requests.request_id`），实现跨进程毫秒级排障关联。
+- **上游帧漂移哨兵**：新增 `GET /admin/api/drift`（鉴权保护）及管理台首页漂移状态卡片，实时统计滑动窗口内空帧率、未知模型回显与工具解析错误，提前发现上游协议变动。
+- **8084 中转边界与 Fail-Closed 安全加固**：
+  - 消除 2MiB 流式响应静默截断：溢出或预提交断流主动中止并返回 `502` 结构化错误，记录 `incomplete_stream`。
+  - 强制 32MiB 请求体上限（定长 + chunked 均返回 `413`）；空 `Host` 头与 `/admin/*`、`/v1beta/models/../admin` 严格返回 `403`。
+  - 新增 `GET /_relay/health?deep=1` 真实探测上游 8083 `/v1/models`（失联返回 `503`），Docker `HEALTHCHECK` 同步升级至 `?deep=1`。
+  - 鉴权 Fail-Closed：`0.0.0.0` 非回环监听必须配置 `WEBQUOTA_RELAY_TOKEN`（`hmac.compare_digest` 校验，缺失时拒绝启动退出码 `2`；`127.0.0.1` 本机回环保持 Lab 免密兼容）。
+- **Docker 与安装脚本安全升级**：`scripts/docker-entrypoint.py` 全量改用子进程环境变量传递 `ADMIN_TOKEN` / `API_KEY`（消除命令行明文凭据），`RELAY_HOST=0.0.0.0` 自动注入 `WEBQUOTA_RELAY_TOKEN`；`install.sh` / `scripts/install.ps1` 升级默认拉取 `v4.0.0` 并支持 `--gateway-only` / `-GatewayOnly` 单二进制安装。
+
+---
+
 ## [v3.2.0] - 2026-12-19
 
 ### 跨平台与容器化部署（Windows / macOS / Linux / Docker 四端就绪）

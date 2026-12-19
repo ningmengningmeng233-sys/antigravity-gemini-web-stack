@@ -43,10 +43,94 @@ type downgradeKey struct {
 	model     string // ModelConfig.Upstream
 }
 
+const kvStrictModelCooldowns = "strict_model_cooldowns"
+
+type persistedDowngradeEntry struct {
+	AccountID int64  `json:"account_id"`
+	Model     string `json:"model"`
+	UntilMs   int64  `json:"until_ms"`
+	UntilUnix int64  `json:"until_unix,omitempty"`
+}
+
 var (
 	downgradeMu    sync.Mutex
 	downgradeUntil = map[downgradeKey]time.Time{}
 )
+
+// persistDowngradesLocked 将当前未过期的降级冷却表序列化写入 SQLite kv 表（调用方须持有 downgradeMu）。
+func persistDowngradesLocked(now time.Time) {
+	if dbw == nil {
+		return
+	}
+	entries := make([]persistedDowngradeEntry, 0, len(downgradeUntil))
+	for k, until := range downgradeUntil {
+		if k.accountID <= 0 || k.model == "" || !until.After(now) {
+			continue
+		}
+		entries = append(entries, persistedDowngradeEntry{
+			AccountID: k.accountID,
+			Model:     k.model,
+			UntilMs:   until.UnixMilli(),
+		})
+	}
+	if len(entries) == 0 {
+		_ = kvDelete(kvStrictModelCooldowns)
+		return
+	}
+	slices.SortFunc(entries, func(a, b persistedDowngradeEntry) int {
+		if a.AccountID < b.AccountID {
+			return -1
+		}
+		if a.AccountID > b.AccountID {
+			return 1
+		}
+		return strings.Compare(a.Model, b.Model)
+	})
+	if b, err := json.Marshal(entries); err == nil {
+		_ = kvSet(kvStrictModelCooldowns, string(b))
+	}
+}
+
+// loadPersistedDowngrades 在进程启动（打开 SQLite）或重启恢复时加载降级冷却表，并自动清理已过期项。
+func loadPersistedDowngrades() {
+	raw := strings.TrimSpace(kvGet(kvStrictModelCooldowns))
+	now := time.Now()
+
+	downgradeMu.Lock()
+	defer downgradeMu.Unlock()
+
+	for k, until := range downgradeUntil {
+		if !until.After(now) {
+			delete(downgradeUntil, k)
+		}
+	}
+	if raw == "" {
+		return
+	}
+	var entries []persistedDowngradeEntry
+	if err := json.Unmarshal([]byte(raw), &entries); err != nil {
+		logf("[strict_model] 解析持久化冷却表失败，已清理损坏记录: %v", err)
+		_ = kvDelete(kvStrictModelCooldowns)
+		return
+	}
+	pruned := false
+	for _, e := range entries {
+		var until time.Time
+		if e.UntilMs > 0 {
+			until = time.UnixMilli(e.UntilMs)
+		} else if e.UntilUnix > 0 {
+			until = time.Unix(e.UntilUnix, 0)
+		}
+		if e.AccountID <= 0 || e.Model == "" || !until.After(now) {
+			pruned = true
+			continue
+		}
+		downgradeUntil[downgradeKey{accountID: e.AccountID, model: e.Model}] = until
+	}
+	if pruned {
+		persistDowngradesLocked(now)
+	}
+}
 
 // quotaResetFn 查账号额度用完后的重置时间，便于测试替换。
 var quotaResetFn = accountQuotaReset
@@ -90,6 +174,7 @@ func markDowngradedWithReset(accountID int64, mc ModelConfig, upstreamReset time
 		until := clampQuotaResetUntil(now, upstreamReset)
 		downgradeMu.Lock()
 		downgradeUntil[key] = until
+		persistDowngradesLocked(now)
 		downgradeMu.Unlock()
 		logf("[strict_model] 账号 #%d 按上游重置时间冷却 %s 到 %s", accountID, mc.Upstream, until.Format(time.RFC3339))
 		return
@@ -97,6 +182,7 @@ func markDowngradedWithReset(accountID int64, mc ModelConfig, upstreamReset time
 	fixed := now.Add(time.Duration(mins) * time.Minute)
 	downgradeMu.Lock()
 	downgradeUntil[key] = fixed
+	persistDowngradesLocked(now)
 	downgradeMu.Unlock()
 
 	go func() {
@@ -104,11 +190,13 @@ func markDowngradedWithReset(accountID int64, mc ModelConfig, upstreamReset time
 		if !ok {
 			return
 		}
-		until := clampQuotaResetUntil(time.Now(), reset)
+		nowAsync := time.Now()
+		until := clampQuotaResetUntil(nowAsync, reset)
 		downgradeMu.Lock()
 		// 查的这段时间里若又被标过一次（或被清掉）就不覆盖，以较新的标记为准。
 		if cur, exists := downgradeUntil[key]; exists && cur.Equal(fixed) {
 			downgradeUntil[key] = until
+			persistDowngradesLocked(nowAsync)
 		}
 		downgradeMu.Unlock()
 		logf("[strict_model] 账号 #%d 额度已用完，%s 冷却到 %s", accountID, mc.Upstream, until.Format(time.RFC3339))
@@ -122,10 +210,12 @@ func coolingAccounts(mc ModelConfig) (map[int64]bool, time.Duration) {
 	now := time.Now()
 	downgradeMu.Lock()
 	defer downgradeMu.Unlock()
+	pruned := false
 	for k, until := range downgradeUntil {
 		left := until.Sub(now)
 		if left <= 0 {
 			delete(downgradeUntil, k)
+			pruned = true
 			continue
 		}
 		if k.model != mc.Upstream {
@@ -135,6 +225,9 @@ func coolingAccounts(mc ModelConfig) (map[int64]bool, time.Duration) {
 		if soonest == 0 || left < soonest {
 			soonest = left
 		}
+	}
+	if pruned {
+		persistDowngradesLocked(now)
 	}
 	return out, soonest
 }
@@ -197,14 +290,35 @@ func retryOnAnotherAccount(res *StreamResult, err error, mc ModelConfig, exclude
 	return res == nil || (res.Emitted == "" && res.EmittedReasoning == "")
 }
 
+// retryAfterSecondsForModelDowngrade 计算降级/全池冷却 429 响应的标准整数秒 Retry-After（恒 >= 1）。
+func retryAfterSecondsForModelDowngrade(e *ModelDowngradedError) int {
+	var wait time.Duration
+	if e != nil {
+		wait = e.RetryAfter
+		if wait <= 0 && e.Requested != "" {
+			_, wait = coolingAccounts(ModelConfig{Upstream: e.Requested})
+		}
+	}
+	if wait <= 0 {
+		return 1
+	}
+	sec := int(math.Ceil(wait.Seconds()))
+	if sec < 1 {
+		return 1
+	}
+	return sec
+}
+
 // writeModelDowngraded 回 429 insufficient_quota：跟 OpenAI 额度用完同一个形状，
-// agent 客户端本来就会把它当「换号 / 等一会」处理，而不是当成功。
+// 统一附带标准整数秒 Retry-After 头（>= 1 秒），保留原有 JSON 错误结构。
 func writeModelDowngraded(w http.ResponseWriter, e *ModelDowngradedError) {
-	if e.RetryAfter > 0 {
-		w.Header().Set("Retry-After", strconv.Itoa(int(math.Ceil(e.RetryAfter.Seconds()))))
+	w.Header().Set("Retry-After", strconv.Itoa(retryAfterSecondsForModelDowngrade(e)))
+	msg := "model downgraded (quota exhausted; strict_model is on)"
+	if e != nil {
+		msg = e.Error()
 	}
 	writeJSON(w, 429, map[string]interface{}{"error": map[string]string{
-		"message": e.Error(),
+		"message": msg,
 		"type":    "insufficient_quota",
 		"code":    "model_downgraded",
 	}})
