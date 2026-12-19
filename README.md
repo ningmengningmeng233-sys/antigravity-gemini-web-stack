@@ -2,6 +2,8 @@
 
 一套**开箱即用、可跨电脑一键部署、零 Python 第三方依赖**的 Gemini 网页版额度聚合与工程化中转技术栈。
 
+> **上手前必看**：所有账号防风控红线、代理避坑、跨机迁移禁忌与日常维护纪律已完整整理在 **[注意事项与避坑指南（CAUTIONS.md）](./CAUTIONS.md)**，建议新电脑部署前先花 2 分钟扫一眼。
+
 它把你浏览器里已登录的 Google Gemini 网页版账号（Ultra / Pro 等）安全转化为本机 `127.0.0.1` 的标准 **OpenAI API**、**Anthropic Messages API** 以及 **Nano Banana 2K 生图/搜索 MCP**，并配套 Antigravity Lab 侧栏**「网页额度监控」**插件与单实例后台保活看门狗。
 
 ---
@@ -178,6 +180,16 @@ node --test test_quota_service.mjs test_quota_snapshot.mjs
 
 ### 无头嵌入其他程序
 详见 [EMBEDDING.md](./EMBEDDING.md)。
+
+---
+
+## 关键注意事项速览（完整版见 [CAUTIONS.md](./CAUTIONS.md)）
+
+- **账号池不要混开不同套餐**：在 `http://127.0.0.1:8083/admin` 建议只启用同档位主力号（如纯 Ultra 池），其余保持手动停用；**不要两台电脑同时高并发共用同一批 Cookie**（换机前先在旧电脑双击 `stop.cmd`）。
+- **4 条核心参数别乱改**：保持 `multi_turn=false`、`strict_model=true`、`auto_delete_conversation=true`、`guard_mode=observe`。
+- **路径与隐私红线**：克隆/解压路径**不要包含中文或空格**；`api-key.txt`、`admin-token.txt`、`data/gemini.db`、`stack-config.json` 严禁外传或提交公开仓库；所有客户端统一连 **`127.0.0.1:8084`**，严禁把 `8083/8084` 暴露到 `0.0.0.0`。
+- **代理与插件前提**：先开稳定代理再启服务（非 `7897/7890/10809/10808` 端口请在 `stack-config.json` 修改 `proxy.url`）；侧栏「网页额度监控」需 **Node.js 22+** 并在安装后**重启一次 Antigravity Lab**。
+- **停服与升级**：不要直接任务管理器硬杀进程（看门狗会秒拉起），务必用 **`stop.cmd`** 优雅停服；若手动启用了 `maintenance on`，维护完记得 `maintenance off` 解锁。
 
 ---
 
