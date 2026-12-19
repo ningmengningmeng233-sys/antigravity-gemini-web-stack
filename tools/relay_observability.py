@@ -30,12 +30,23 @@ DEFAULT_ALLOWED_ROUTES = (
     "GET /v1/models",
     "POST /v1/chat/completions",
     "POST /v1/messages",
+    "POST /v1/responses",
+    "GET /v1beta/models",
+    "POST /v1beta/models/{model}:{action}",
     "POST /mcp",
 )
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "[::1]"})
 VALID_REASONING_EFFORTS = frozenset({"none", "minimal", "low", "medium", "high", "xhigh"})
 _SAFE_MODEL_RE = re.compile(r"[^a-zA-Z0-9._:/-]")
 _ATTACHMENT_PART_TYPE_SET = frozenset(ATTACHMENT_PART_TYPES)
+_V1BETA_ALLOWED_ACTIONS = frozenset({"generateContent", "streamGenerateContent", "countTokens"})
+_V1BETA_MODEL_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+_V1BETA_MODEL_ACTION_RE = re.compile(
+    r"^/v1beta/models/([A-Za-z0-9._-]{1,128}):(generateContent|streamGenerateContent|countTokens)$"
+)
+_V1BETA_PATTERN_TOKENS = frozenset({"/v1beta/models/{model}:{action}", "/v1beta/models/*"})
+_SENSITIVE_QUERY_KEYS = frozenset({"key", "api_key", "apikey", "access_token", "token"})
+_FORBIDDEN_METHOD_ROUTES = frozenset({("GET", "/v1/responses")})
 
 
 def _sanitize_model_name(raw: object) -> str:
@@ -95,6 +106,73 @@ def _parse_allowed_routes(routes: tuple[str, ...]) -> dict[str, set[str]]:
             continue
         mapping.setdefault(norm_path, set()).add(method)
     return mapping
+
+
+def match_v1beta_model_action(raw_path: str) -> tuple[str, str] | None:
+    """Strictly validate `/v1beta/models/{model}:{action}` rejecting traversal, slashes, and percent-encoding."""
+    if not raw_path or not raw_path.startswith("/"):
+        return None
+    path_only = raw_path.split("?", 1)[0]
+    if (
+        "%" in path_only
+        or "\\" in path_only
+        or "://" in path_only
+        or any(ord(ch) < 32 or ord(ch) == 127 for ch in path_only)
+    ):
+        return None
+    norm_path, ok = _normalize_route_path(raw_path)
+    if not ok or norm_path != path_only:
+        return None
+    m = _V1BETA_MODEL_ACTION_RE.match(path_only)
+    if not m:
+        return None
+    model, action = m.group(1), m.group(2)
+    if ".." in model or model in (".", "..") or not _V1BETA_MODEL_NAME_RE.match(model):
+        return None
+    if action not in _V1BETA_ALLOWED_ACTIONS:
+        return None
+    return model, action
+
+
+def strip_sensitive_query_params(raw_path: str) -> str:
+    """Strip sensitive credential query params (e.g. `?key=...`) while preserving safe ones like `?alt=sse`."""
+    if not raw_path or "?" not in raw_path:
+        return raw_path
+    path_only, _, query = raw_path.partition("?")
+    if not query:
+        return path_only
+    pairs = urllib.parse.parse_qsl(query, keep_blank_values=True)
+    kept = [(k, v) for k, v in pairs if k.strip().lower() not in _SENSITIVE_QUERY_KEYS]
+    if not kept:
+        return path_only
+    return f"{path_only}?{urllib.parse.urlencode(kept, doseq=True)}"
+
+
+def match_allowed_route(
+    method: str,
+    raw_path: str,
+    norm_path: str,
+    routes: tuple[str, ...],
+) -> tuple[bool, int, str]:
+    """Match `(method, raw_path, norm_path)` against exact and strictly bounded pattern allowlist."""
+    m = method.upper()
+    if (m, norm_path) in _FORBIDDEN_METHOD_ROUTES:
+        return False, 403, "blocked_route"
+    exact_map = _parse_allowed_routes(routes)
+    if norm_path not in _V1BETA_PATTERN_TOKENS and norm_path in exact_map:
+        if m in exact_map[norm_path]:
+            return True, 200, "ok"
+        return False, 405, "blocked_method"
+
+    v1beta_methods: set[str] = set()
+    for pat in _V1BETA_PATTERN_TOKENS:
+        v1beta_methods.update(exact_map.get(pat, ()))
+    if v1beta_methods and match_v1beta_model_action(raw_path) is not None:
+        if m in v1beta_methods:
+            return True, 200, "ok"
+        return False, 405, "blocked_method"
+
+    return False, 403, "blocked_route"
 
 
 def _classify_tool_choice(payload: dict) -> str:
@@ -172,6 +250,31 @@ def extract_sanitized_request_features_from_payload(
 ) -> dict[str, Any]:
     """Extract strictly de-identified numeric/enum telemetry from an already-parsed JSON dict."""
     feats = _empty_sanitized_features(body_b)
+    v1beta_match = match_v1beta_model_action(route_path)
+    if v1beta_match is not None:
+        model_name, action = v1beta_match
+        model = _sanitize_model_name(model_name)
+        feats["model"] = model
+        feats["stream"] = action == "streamGenerateContent"
+        feats["effective_tier"] = _derive_effective_tier(model, "omitted")
+        return feats
+
+    if route_path == "/v1/responses":
+        if not isinstance(payload, dict):
+            return feats
+        model = _sanitize_model_name(payload.get("model"))
+        reasoning_effort = _classify_reasoning_effort(payload)
+        feats["model"] = model
+        feats["stream"] = bool(payload.get("stream") is True)
+        feats["tool_choice_raw"] = _classify_tool_choice(payload)
+        feats["reasoning_effort"] = reasoning_effort
+        feats["effective_tier"] = _derive_effective_tier(model, reasoning_effort)
+        tools = payload.get("tools")
+        if isinstance(tools, list) and tools:
+            feats["tool_count"] = len(tools)
+            feats["tools_B"] = _utf8_len(json.dumps(tools, ensure_ascii=False, separators=(",", ":")))
+        return feats
+
     if route_path != "/v1/chat/completions" or not isinstance(payload, dict):
         return feats
 
@@ -250,7 +353,9 @@ def extract_sanitized_request_features(route_path: str, body: bytes | None) -> d
     Never captures prompt text, tool arguments, headers, secrets, or user identifiers.
     """
     body_b = len(body) if body else 0
-    if not body or route_path != "/v1/chat/completions":
+    if match_v1beta_model_action(route_path) is not None:
+        return extract_sanitized_request_features_from_payload(route_path, None, body_b=body_b)
+    if not body or route_path not in ("/v1/chat/completions", "/v1/responses"):
         return _empty_sanitized_features(body_b)
     try:
         payload = json.loads(body.decode("utf-8"))

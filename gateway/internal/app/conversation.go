@@ -636,7 +636,7 @@ func streamGenerateConv(ctx context.Context, prompt string, mc ModelConfig, conv
 			TTFBMs:           ttfb,
 			TotalMs:          time.Since(t0).Milliseconds(),
 		}
-		fetchUnrequestedMedia(mc, result, conv.cookie, conv.sapisid, xsrf, proxyURL, conv.authuser)
+		fetchUnrequestedMediaCtx(ctx, mc, result, conv.cookie, conv.sapisid, xsrf, proxyURL, conv.authuser)
 		return result, nil
 	}
 	return &StreamResult{ProxyID: p.ID, ProxyName: p.Name, AccountID: conv.accountID}, lastErr

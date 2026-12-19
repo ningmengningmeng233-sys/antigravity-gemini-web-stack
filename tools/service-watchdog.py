@@ -12,19 +12,20 @@ Never kills existing processes or opens UI windows. Zero hardcoded user paths.
 from __future__ import annotations
 
 import argparse
-import ctypes
 import importlib.util
 import json
 import os
+import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
 
 def _load_runtime_config():
@@ -46,8 +47,14 @@ ROOT = _RC.default_root()
 MUTEX_NAME = _RC.LEGACY_DEFAULT_MUTEX
 MAX_LOG_BYTES = 256 * 1024
 
-BG_FLAGS = subprocess.CREATE_NO_WINDOW | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+BG_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
 _LOOPBACK_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def _bg_popen_kwargs() -> dict[str, Any]:
+    if sys.platform == "win32":
+        return {"creationflags": BG_FLAGS}
+    return {"start_new_session": True}
 
 
 def loopback_open(req, timeout: float = 3.0):
@@ -75,34 +82,12 @@ def http_alive(url: str, timeout: float = 2.5, http_open: Callable = loopback_op
 
 
 def acquire_single_instance_mutex(name: str = MUTEX_NAME):
-    """Return kernel mutex handle if acquired, or None if another instance holds it."""
-    if sys.platform != "win32":
-        return object()
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_bool, ctypes.c_wchar_p]
-    kernel32.CreateMutexW.restype = ctypes.c_void_p
-    kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
-    kernel32.CloseHandle.restype = ctypes.c_bool
-    ctypes.set_last_error(0)
-    handle = kernel32.CreateMutexW(None, False, name)
-    if not handle:
-        return None
-    err = ctypes.get_last_error()
-    if err == 183:  # ERROR_ALREADY_EXISTS
-        kernel32.CloseHandle(handle)
-        return None
-    return handle
+    """Return cross-platform mutex handle if acquired, or None if another instance holds it."""
+    return _RC.acquire_single_instance_mutex(name)
 
 
 def release_mutex(handle) -> None:
-    if sys.platform == "win32" and handle:
-        try:
-            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-            kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
-            kernel32.CloseHandle.restype = ctypes.c_bool
-            kernel32.CloseHandle(handle)
-        except Exception:
-            pass
+    _RC.release_mutex(handle)
 
 
 def append_log(log_path: Path, message: str, max_bytes: int = MAX_LOG_BYTES) -> None:
@@ -277,7 +262,7 @@ class ServiceWatchdog:
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
-            creationflags=BG_FLAGS,
+            **_bg_popen_kwargs(),
         )
 
     def _can_restart(self, service: str) -> bool:
@@ -326,7 +311,7 @@ class ServiceWatchdog:
             return False
         if not self._can_restart("interface"):
             return False
-        exe = self.config.gateway_exe or (self.config.root / "gemini-web2api-go.exe")
+        exe = self.config.gateway_exe or _RC.resolve_gateway_exe(self.config.root)
         if not exe.is_file():
             self._log(f"ERROR: missing {exe}")
             self._record_restart("interface")
@@ -518,16 +503,31 @@ def main(argv: list[str] | None = None) -> int:
         f"fail_threshold={cfg.failure_threshold} max_restarts={cfg.max_restarts_per_window}/{int(cfg.restart_window_sec)}s "
         f"mutex={cfg.mutex_name}",
     )
+    stop_event = threading.Event()
+
+    def _handle_stop_signal(signum, _frame) -> None:
+        stop_event.set()
+        append_log(cfg.log_path, f"watchdog received signal {signum}, shutting down")
+
+    for sig_name in ("SIGTERM", "SIGINT"):
+        sig_obj = getattr(signal, sig_name, None)
+        if sig_obj is not None:
+            try:
+                signal.signal(sig_obj, _handle_stop_signal)
+            except (ValueError, OSError):
+                pass
+
     try:
         if ns.once:
             dog.tick()
             return 0
-        while True:
+        while not stop_event.is_set():
             try:
                 dog.tick()
             except Exception as err:
                 append_log(cfg.log_path, f"tick error: {type(err).__name__}")
-            time.sleep(cfg.interval_sec)
+            stop_event.wait(max(0.1, float(cfg.interval_sec)))
+        return 0
     finally:
         release_mutex(mutex)
 

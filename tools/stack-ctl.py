@@ -11,6 +11,7 @@ import ctypes
 import importlib.util
 import json
 import os
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -118,13 +119,87 @@ def set_maintenance_lock(stack_cfg, *, enabled: bool, reason: str = "manual", dr
         }
 
 
-def _find_stack_pids(stack_cfg) -> dict[str, list[int]]:
-    """Find PIDs belonging strictly to this stack root (watchdog, relay, gateway)."""
+def _pid_alive_posix(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _read_optional_pid_file(path: Path) -> int | None:
+    if not path.is_file():
+        return None
+    try:
+        text = path.read_text(encoding="utf-8", errors="ignore").strip().splitlines()[0].strip()
+        pid = int(text)
+        return pid if pid > 0 else None
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def _find_stack_pids_posix(stack_cfg) -> dict[str, list[int]]:
+    """Discover stack PIDs on Linux/macOS via optional PID files + `ps -eo pid=,args=`."""
     out: dict[str, list[int]] = {"watchdog": [], "relay": [], "gateway": []}
-    if sys.platform != "win32":
-        return out
+    my_pid = os.getpid()
     root_norm = str(stack_cfg.root.resolve()).lower()
     gw_exe_norm = str(stack_cfg.gateway.exe.resolve()).lower()
+    gw_name_norm = stack_cfg.gateway.exe.name.lower()
+
+    # 1. Optional PID files (<root>/run/<role>.pid or <root>/<role>.pid)
+    for role in ("watchdog", "relay", "gateway"):
+        for pid_file in (stack_cfg.root / "run" / f"{role}.pid", stack_cfg.root / f"{role}.pid"):
+            pid = _read_optional_pid_file(pid_file)
+            if pid and pid != my_pid and _pid_alive_posix(pid) and pid not in out[role]:
+                out[role].append(pid)
+
+    # 2. POSIX `ps -eo pid=,args=` scoped strictly to this stack root
+    try:
+        proc = subprocess.run(
+            ["ps", "-eo", "pid=,args="],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15,
+        )
+        for line in (proc.stdout or "").splitlines():
+            parts = line.strip().split(None, 1)
+            if len(parts) < 2:
+                continue
+            try:
+                pid = int(parts[0])
+            except ValueError:
+                continue
+            if pid <= 0 or pid == my_pid:
+                continue
+            cl = parts[1].lower()
+            if root_norm not in cl and gw_exe_norm not in cl:
+                continue
+            if "service-watchdog.py" in cl:
+                if pid not in out["watchdog"]:
+                    out["watchdog"].append(pid)
+            elif "local-relay.py" in cl:
+                if pid not in out["relay"]:
+                    out["relay"].append(pid)
+            elif gw_exe_norm in cl or gw_name_norm in cl or "gemini-web2api-go" in cl:
+                if pid not in out["gateway"]:
+                    out["gateway"].append(pid)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        pass
+    return out
+
+
+def _find_stack_pids(stack_cfg) -> dict[str, list[int]]:
+    """Find PIDs belonging strictly to this stack root (watchdog, relay, gateway)."""
+    if sys.platform != "win32":
+        return _find_stack_pids_posix(stack_cfg)
+    out: dict[str, list[int]] = {"watchdog": [], "relay": [], "gateway": []}
+    root_norm = str(stack_cfg.root.resolve()).lower()
+    gw_exe_norm = str(stack_cfg.gateway.exe.resolve()).lower()
+    gw_name_norm = stack_cfg.gateway.exe.name.lower()
     ps_cmd = (
         "Get-CimInstance Win32_Process | "
         "Where-Object { $_.Name -match 'gemini-web2api|python' } | "
@@ -154,11 +229,47 @@ def _find_stack_pids(stack_cfg) -> dict[str, list[int]]:
                 out["watchdog"].append(pid)
             elif "local-relay.py" in cl:
                 out["relay"].append(pid)
-            elif gw_exe_norm in cl or "gemini-web2api-go.exe" in cl:
+            elif gw_exe_norm in cl or gw_name_norm in cl or "gemini-web2api-go" in cl:
                 out["gateway"].append(pid)
     except (OSError, subprocess.SubprocessError, ValueError):
         pass
     return out
+
+
+def _terminate_pid_posix(pid: int, grace_sec: float = 3.0) -> bool:
+    """Gracefully stop a POSIX process with SIGTERM -> wait -> SIGKILL fallback."""
+    if pid <= 0:
+        return False
+    sigterm = getattr(signal, "SIGTERM", 15)
+    sigkill = getattr(signal, "SIGKILL", sigterm)
+    try:
+        os.kill(pid, sigterm)
+    except ProcessLookupError:
+        return True
+    except PermissionError:
+        return False
+    except OSError:
+        return False
+
+    deadline = time.monotonic() + max(0.0, float(grace_sec))
+    while time.monotonic() < deadline:
+        if not _pid_alive_posix(pid):
+            return True
+        time.sleep(0.1)
+
+    try:
+        os.kill(pid, sigkill)
+    except ProcessLookupError:
+        return True
+    except OSError:
+        return not _pid_alive_posix(pid)
+
+    kill_deadline = time.monotonic() + 1.0
+    while time.monotonic() < kill_deadline:
+        if not _pid_alive_posix(pid):
+            return True
+        time.sleep(0.05)
+    return not _pid_alive_posix(pid)
 
 
 def _terminate_pid_windows(pid: int) -> bool:
@@ -187,6 +298,12 @@ def _terminate_pid_windows(pid: int) -> bool:
         k32.CloseHandle(handle)
 
 
+def _terminate_pid(pid: int) -> bool:
+    if sys.platform == "win32":
+        return _terminate_pid_windows(pid)
+    return _terminate_pid_posix(pid)
+
+
 def stop_stack(stack_cfg, *, drain_timeout_sec: float = 10.0, keep_lock: bool = True) -> dict[str, Any]:
     """Acquire maintenance lock, drain in-flight relay requests, and stop only this stack's processes."""
     lock_res = set_maintenance_lock(stack_cfg, enabled=True, reason="stack-ctl stop", drain_timeout_sec=drain_timeout_sec)
@@ -195,7 +312,7 @@ def stop_stack(stack_cfg, *, drain_timeout_sec: float = 10.0, keep_lock: bool = 
     # Stop watchdog first so it cannot race, then relay, then gateway
     for role in ("watchdog", "relay", "gateway"):
         for pid in pids.get(role, []):
-            if _terminate_pid_windows(pid):
+            if _terminate_pid(pid):
                 stopped[role].append(pid)
     # Wait briefly for sockets and mutex to close
     deadline = time.monotonic() + 5.0

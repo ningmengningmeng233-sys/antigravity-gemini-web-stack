@@ -365,9 +365,9 @@ test('WO-05: parseRetryAfterMs parses integer seconds, HTTP date, and returns nu
 });
 
 test('WO-05: detectTierGroup aligns with v4.36.0 tier.go (-1=workspace, 1=free, >1=paid/ultra, Pro label=pro)', () => {
-  assert.equal(detectTierGroup('Valentin-Pro', 2), 'pro');
-  assert.equal(detectTierGroup('Pintos-Ultra', 6), 'ultra');
-  assert.equal(detectTierGroup('Darianeen Eskermere', 3), 'ultra');
+  assert.equal(detectTierGroup('Sample-Pro', 2), 'pro');
+  assert.equal(detectTierGroup('Sample-Ultra', 6), 'ultra');
+  assert.equal(detectTierGroup('Sample Member', 3), 'ultra');
   assert.equal(detectTierGroup('Free-User', 1), 'free');
   assert.equal(detectTierGroup('Workspace-User', -1), 'workspace');
 });

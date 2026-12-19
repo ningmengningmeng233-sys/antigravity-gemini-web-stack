@@ -21,7 +21,9 @@ import {
   loadPrefsFromDisk,
   normalizeQuotaSource,
   queryLocalDbMetrics,
+  queryLocalDbProxyState,
   readAdminToken,
+  resolveDefaultRateFilePath,
   resolveStackPaths,
   writeJsonAtomic,
 } from './quota_paths.mjs';
@@ -44,7 +46,10 @@ import {
   detectTierGroup,
   extractSyncStatus,
   makeWhitelistedBucket,
+  normalizeProxyRecord,
+  resolveAccountProxyBinding,
   resolveAccountWebQuota,
+  summarizeProxyPool,
 } from './quota_snapshot.mjs';
 
 export {
@@ -57,6 +62,7 @@ export {
   parseGraphqlUsage,
   parseUsageFromPage,
   queryLocalDbMetrics,
+  queryLocalDbProxyState,
   readAdminToken,
   resolveStackPaths,
 };
@@ -87,6 +93,11 @@ export function sanitizeAccount(raw, dbAcc, prefs = DEFAULT_PREFS, opts = {}) {
   const configGeneration = opts.configGeneration || 'default';
   const quotaSource = opts.quotaSource || prefs.quotaSource || 'local';
 
+  const proxy = resolveAccountProxyBinding(raw, {
+    proxyById: opts.proxyById || null,
+    dbProxyId: opts.dbProxyId ?? null,
+  });
+
   const safe = {
     id: Number(raw.id),
     label,
@@ -100,7 +111,8 @@ export function sanitizeAccount(raw, dbAcc, prefs = DEFAULT_PREFS, opts = {}) {
     lastError: String(raw.last_error || ''),
     lastOkAt: raw.last_ok_at ? Number(raw.last_ok_at) : null,
     lastUsedAt: raw.last_used_at ? Number(raw.last_used_at) : null,
-    proxyName: String(raw.proxy_name || ''),
+    proxyName: proxy.name || String(raw.proxy_name || ''),
+    proxy,
     note: String(raw.note || ''),
   };
 
@@ -284,7 +296,7 @@ export function createQuotaService({
   const webCachePath = dataDir ? path.join(dataDir, 'web-quota-cache.json') : null;
   const ratePath = rateFilePath
     || env.WEBQUOTA_RATE_FILE
-    || path.join(env.LOCALAPPDATA || dataDir || os.tmpdir(), 'AGY-Gateway', 'quota-rate.json');
+    || resolveDefaultRateFilePath({ env, dataDir });
 
   let videoCache = null;
   let configEpoch = 0;
@@ -643,7 +655,29 @@ export function createQuotaService({
     const gatewayUp = cookiesRes.status === 'fulfilled' && cookiesRes.value.status === 200;
 
     const dbMetrics = queryLocalDbMetrics(paths.dbPath, nowSec);
+    const dbProxyState = queryLocalDbProxyState(paths.dbPath);
     const rawCookies = gatewayUp ? (cookiesRes.value.data?.items || []) : [];
+
+    const gatewayProxiesOk = proxiesRes.status === 'fulfilled' && proxiesRes.value.status === 200;
+    const rawProxies = gatewayProxiesOk
+      ? (Array.isArray(proxiesRes.value.data) ? proxiesRes.value.data : (proxiesRes.value.data?.items || proxiesRes.value.data?.proxies || []))
+      : dbProxyState.proxies;
+    const baseProxies = rawProxies.map((p) => {
+      const norm = normalizeProxyRecord(p);
+      return {
+        id: p.id ?? norm.id,
+        name: norm.name,
+        enabled: norm.enabled,
+        failCount: norm.failCount,
+        status: norm.status === 'healthy' ? 'ok' : norm.status,
+        lastError: norm.lastError,
+      };
+    });
+    const proxyById = new Map();
+    for (const p of rawProxies) {
+      const norm = normalizeProxyRecord(p);
+      if (norm.id > 0) proxyById.set(norm.id, norm);
+    }
 
     purgeStaleAccountCaches(rawCookies, prefs);
 
@@ -657,12 +691,15 @@ export function createQuotaService({
       .map((item) => {
         const accGen = accountConfigGen(item, postGen);
         const cached = item.status === 'enabled' ? webQuotaCache.get(Number(item.id)) : null;
+        const dbProxyId = dbProxyState.accountBindings[String(item.id)] ?? null;
         return sanitizeAccount(item, dbMetrics.byAccount[String(item.id)], prefs, {
           nowSec,
           nowMs,
           cachedEntry: cached,
           configGeneration: accGen,
           quotaSource: prefs.quotaSource,
+          proxyById,
+          dbProxyId,
         });
       })
       .sort((a, b) => {
@@ -689,17 +726,8 @@ export function createQuotaService({
       perIpRph: Number(rawCfg.per_ip_rph ?? 0),
     };
 
-    const rawProxies = proxiesRes.status === 'fulfilled' && proxiesRes.value.status === 200
-      ? (Array.isArray(proxiesRes.value.data) ? proxiesRes.value.data : (proxiesRes.value.data?.items || proxiesRes.value.data?.proxies || []))
-      : [];
-    const proxies = rawProxies.map((p) => ({
-      id: p.id,
-      name: String(p.name || `#${p.id}`),
-      enabled: p.enabled !== false,
-      failCount: Number(p.fail_count || 0),
-      status: String(p.status || 'ok'),
-      lastError: String(p.last_error || ''),
-    }));
+    const proxies = baseProxies;
+    const proxyPool = summarizeProxyPool(rawProxies, accounts);
 
     const enabledAccounts = accounts.filter((a) => a.status === 'enabled');
     const poolSummary = summarizePoolQuotas(accounts, enabledAccounts, dbMetrics);
@@ -724,6 +752,7 @@ export function createQuotaService({
       accounts,
       usage: usageItems,
       proxies,
+      proxyPool,
       config: safeConfig,
       hourly12h: dbMetrics.hourly12h,
       daily7d: dbMetrics.daily7d,

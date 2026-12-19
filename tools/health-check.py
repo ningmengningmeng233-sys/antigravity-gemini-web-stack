@@ -47,15 +47,88 @@ def tcp_ok(host: str, port: int, timeout: float = 1.0) -> bool:
         return False
 
 
-def _count_lab_processes(image_name: str = "Antigravity Lab.exe") -> int:
+def _count_lab_processes(image_name: str | None = None) -> int:
+    target = image_name or ("Antigravity Lab.exe" if sys.platform == "win32" else "Antigravity Lab")
+    if sys.platform == "win32":
+        try:
+            out = subprocess.run(
+                ["tasklist", "/FI", f"IMAGENAME eq {target}", "/NH"],
+                capture_output=True, text=True, timeout=8, encoding="gbk", errors="replace", creationflags=NO_WINDOW,
+            ).stdout or ""
+            return sum(1 for line in out.splitlines() if target.lower() in line.lower())
+        except (OSError, subprocess.SubprocessError):
+            return 0
     try:
         out = subprocess.run(
-            ["tasklist", "/FI", f"IMAGENAME eq {image_name}", "/NH"],
-            capture_output=True, text=True, timeout=8, encoding="gbk", errors="replace", creationflags=NO_WINDOW,
+            ["ps", "-eo", "pid=,args="],
+            capture_output=True, text=True, timeout=8, encoding="utf-8", errors="replace",
         ).stdout or ""
-        return sum(1 for line in out.splitlines() if image_name.lower() in line.lower())
+        my_pid = str(os.getpid())
+        needle = target.lower()
+        count = 0
+        for line in out.splitlines():
+            parts = line.strip().split(None, 1)
+            if len(parts) < 2 or parts[0] == my_pid:
+                continue
+            if needle in parts[1].lower():
+                count += 1
+        return count
     except (OSError, subprocess.SubprocessError):
         return 0
+
+
+def _read_db_accounts_and_proxies(db_path: Path) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Read enabled accounts (with optional proxy_id) and proxies table safely for any schema version."""
+    if not db_path.is_file():
+        return [], []
+    con = sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True)
+    try:
+        tables = {
+            row[0]
+            for row in con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        }
+        proxies_out: list[dict[str, Any]] = []
+        proxy_name_by_id: dict[int, str] = {}
+        if "proxies" in tables:
+            p_cols = {row[1] for row in con.execute("PRAGMA table_info(proxies)").fetchall()}
+            has_name = "name" in p_cols
+            sql = (
+                "SELECT id, name, enabled, fail_count FROM proxies WHERE enabled=1"
+                if has_name
+                else "SELECT id, '' AS name, enabled, fail_count FROM proxies WHERE enabled=1"
+            )
+            for pid, pname, penabled, pfail in con.execute(sql).fetchall():
+                label = str(pname or f"proxy#{pid}")
+                proxy_name_by_id[int(pid)] = label
+                proxies_out.append({
+                    "id": pid,
+                    "name": label,
+                    "enabled": bool(penabled),
+                    "fail_count": int(pfail or 0),
+                })
+
+        accs_out: list[dict[str, Any]] = []
+        if "accounts" in tables:
+            a_cols = {row[1] for row in con.execute("PRAGMA table_info(accounts)").fetchall()}
+            has_proxy_id = "proxy_id" in a_cols
+            sql = (
+                "SELECT id, label, status, fail_count, proxy_id FROM accounts WHERE status='enabled'"
+                if has_proxy_id
+                else "SELECT id, label, status, fail_count, NULL AS proxy_id FROM accounts WHERE status='enabled'"
+            )
+            for aid, alabel, astatus, afail, aproxy_id in con.execute(sql).fetchall():
+                pid_int = int(aproxy_id) if aproxy_id is not None and int(aproxy_id) > 0 else None
+                accs_out.append({
+                    "id": aid,
+                    "label": alabel,
+                    "status": astatus,
+                    "fail_count": int(afail or 0),
+                    "proxy_id": pid_int,
+                    "proxy_name": proxy_name_by_id.get(pid_int) if pid_int is not None else None,
+                })
+        return accs_out, proxies_out
+    finally:
+        con.close()
 
 
 def run_health_checks(stack_cfg=None, *, headless: bool = False) -> dict[str, Any]:
@@ -72,7 +145,7 @@ def run_health_checks(stack_cfg=None, *, headless: bool = False) -> dict[str, An
             ok_all = False
         checks.append({"name": name, "ok": passed, "detail": detail})
 
-    # 1. Local proxy
+    # 1. Local proxy & optional multi-proxy pool
     if stack_cfg.proxy.enabled:
         p_ok = tcp_ok(stack_cfg.proxy.host, stack_cfg.proxy.port)
         add(
@@ -82,6 +155,44 @@ def run_health_checks(stack_cfg=None, *, headless: bool = False) -> dict[str, An
         )
     else:
         add("代理配置", True, "已配置为直连模式（不走代理）")
+
+    pool_entries = tuple(getattr(stack_cfg.proxy, "pool", ()) or ())
+    pool_report_items: list[dict[str, Any]] = []
+    if pool_entries:
+        enabled_entries = [e for e in pool_entries if e.enabled]
+        reachable_cnt = 0
+        details: list[str] = []
+        for entry in pool_entries:
+            if not entry.enabled:
+                pool_report_items.append({
+                    "name": entry.name,
+                    "host": entry.host,
+                    "port": entry.port,
+                    "weight": entry.weight,
+                    "enabled": False,
+                    "reachable": None,
+                })
+                continue
+            node_ok = tcp_ok(entry.host, entry.port)
+            if node_ok:
+                reachable_cnt += 1
+            pool_report_items.append({
+                "name": entry.name,
+                "host": entry.host,
+                "port": entry.port,
+                "weight": entry.weight,
+                "enabled": True,
+                "reachable": node_ok,
+            })
+            details.append(f"{entry.name}({entry.host}:{entry.port}={'OK' if node_ok else 'FAIL'})")
+        pool_ok = (len(enabled_entries) == 0) or (reachable_cnt == len(enabled_entries))
+        add(
+            "多代理池连通性",
+            pool_ok,
+            f"{reachable_cnt}/{len(enabled_entries)} 可达" + (f": {', '.join(details)}" if details else " (无启用节点)"),
+        )
+
+    account_bindings: list[dict[str, Any]] = []
 
     # 2. Gateway + account pool + proxy pool
     try:
@@ -102,27 +213,33 @@ def run_health_checks(stack_cfg=None, *, headless: bool = False) -> dict[str, An
         ad = inner.get("auto_delete_conversation")
         rph_cap = inner.get("per_ip_rph")
         db_path = stack_cfg.gateway.db_path
-        accs: list = []
-        proxies: list = []
-        if db_path.is_file():
-            con = sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True)
-            try:
-                accs = con.execute("SELECT id, label, status, fail_count FROM accounts WHERE status='enabled'").fetchall()
-                proxies = con.execute("SELECT id, enabled, fail_count FROM proxies WHERE enabled=1").fetchall()
-            finally:
-                con.close()
-        acc_ok = len(accs) >= 1 and all(a[3] == 0 for a in accs)
-        prx_ok = (not stack_cfg.proxy.enabled) or (len(proxies) >= 1 and all(p[2] < 3 for p in proxies))
+        accs, proxies = _read_db_accounts_and_proxies(db_path)
+        account_bindings = [
+            {
+                "account_id": a["id"],
+                "label": a["label"],
+                "proxy_id": a["proxy_id"],
+                "proxy_name": a["proxy_name"],
+            }
+            for a in accs
+        ]
+        acc_ok = len(accs) >= 1 and all(a["fail_count"] == 0 for a in accs)
+        prx_ok = (not stack_cfg.proxy.enabled) or (len(proxies) >= 1 and all(p["fail_count"] < 3 for p in proxies))
         host_ok = (not deploy_host) or (deploy_host in ("127.0.0.1", "localhost", "::1"))
+        bound_cnt = sum(1 for a in accs if a["proxy_id"] is not None)
         add(
             f"{stack_cfg.gateway.port} 网页网关",
             host_ok,
-            f"host={deploy_host or 'unknown'}, web_channel={wc}, multi_turn={mt}, auto_del={ad}, cooldown={cd}m, rph上限={rph_cap}, 启用账号={len(accs)}, 代理健康={prx_ok}",
+            f"host={deploy_host or 'unknown'}, web_channel={wc}, multi_turn={mt}, auto_del={ad}, cooldown={cd}m, rph上限={rph_cap}, 启用账号={len(accs)}, 绑定出口={bound_cnt}/{len(accs)}, 代理健康={prx_ok}",
         )
+        acc_parts = []
+        for a in accs:
+            bind_tag = f", proxy={a['proxy_name'] or ('#' + str(a['proxy_id']))}" if a["proxy_id"] is not None else ""
+            acc_parts.append(f"#{a['id']} {a['label']}(fail={a['fail_count']}{bind_tag})")
         add(
             f"{stack_cfg.gateway.port} 账号池",
             acc_ok,
-            ", ".join(f"#{a[0]} {a[1]}(fail={a[3]})" for a in accs) or "无启用账号",
+            ", ".join(acc_parts) or "无启用账号",
         )
     except Exception as err:
         add(f"{stack_cfg.gateway.port} 网页网关", False, f"不可达: {err}")
@@ -170,7 +287,8 @@ def run_health_checks(stack_cfg=None, *, headless: bool = False) -> dict[str, An
     if not headless and stack_cfg.lab.enabled:
         lab_roaming = stack_cfg.lab.appdata_dir
         orig_gemini = stack_cfg.lab.orig_gemini_dir
-        lab_img = stack_cfg.lab.exe.name if stack_cfg.lab.exe else "Antigravity Lab.exe"
+        default_lab_img = "Antigravity Lab.exe" if sys.platform == "win32" else "Antigravity Lab"
+        lab_img = stack_cfg.lab.exe.name if stack_cfg.lab.exe else default_lab_img
         lab_cnt = _count_lab_processes(lab_img)
         add("Antigravity Lab 进程", lab_cnt >= 1, f"运行中 ({lab_cnt} 进程)" if lab_cnt >= 1 else "未启动")
 
@@ -227,6 +345,12 @@ def run_health_checks(stack_cfg=None, *, headless: bool = False) -> dict[str, An
         "mode": "headless" if effective_headless else "full",
         "summary": "ALL_GREEN" if ok_all else "NEEDS_ATTENTION",
         "checks": checks,
+        "proxy_pool": {
+            "configured": len(pool_entries),
+            "strict_binding": bool(getattr(stack_cfg.proxy, "strict_binding", False)),
+            "items": pool_report_items,
+            "account_bindings": account_bindings,
+        },
     }
 
 

@@ -122,6 +122,9 @@ type ModelConfig struct {
 	// PinAccountID forces the request onto one cookie-pool account (no fallback to
 	// others). Required to continue a conversation, which lives in that account.
 	PinAccountID int64
+	// PinInFlightHeld indicates the caller already acquired accountFlight[PinAccountID]
+	// (e.g. callOnVideoAccount / imageFallback), avoiding double-counting in streamGenerateOnce.
+	PinInFlightHeld bool
 	// Cont, when set, sends this request as the next turn of an existing Gemini
 	// conversation (used for video extension: "reply to the video").
 	Cont *ConvRef
@@ -672,7 +675,9 @@ func streamGenerateOnce(ctx context.Context, prompt string, pc promptCtx, mc Mod
 			return res, &pinnedAccountError{ID: mc.PinAccountID}
 		}
 		acct = a
-		releaseAcct = acquireAccountInFlight(a.ID)
+		if !mc.PinInFlightHeld {
+			releaseAcct = acquireAccountInFlight(a.ID)
+		}
 	} else if !anonFirstEligible(mc, len(pending) > 0) || tokensExceed(prompt, freeContextTokens) {
 		// 匿名优先也不走匿名：正文超过匿名的上限，只有付费号读得下
 		a, rel, s, err := acquireAccountForModel(mc, skipFreeAccountsFor(prompt, exclude))
@@ -1358,8 +1363,8 @@ func streamGenerateOnce(ctx context.Context, prompt string, pc promptCtx, mc Mod
 			var rcid string
 			aerr := gifBlockedByTempChat(mc.Tool, tempChatHolds, string(raw))
 			if aerr == nil {
-				arts, rcid, aerr = fetchMediaArtifacts(
-					mc.Tool, string(raw), cid, rid,
+				arts, rcid, aerr = fetchMediaArtifactsCtx(
+					ctx, mc.Tool, string(raw), cid, rid,
 					cookieStr, sapisid, xsrfToken, proxyURL, mime, authUser)
 			}
 			result.ConvRCID = rcid
@@ -1371,7 +1376,7 @@ func streamGenerateOnce(ctx context.Context, prompt string, pc promptCtx, mc Mod
 				logf("[media] 取回 %d 份产物", len(arts))
 			}
 		}
-		fetchUnrequestedMedia(mc, result, cookieStr, sapisid, xsrfToken, proxyURL, authUser)
+		fetchUnrequestedMediaCtx(ctx, mc, result, cookieStr, sapisid, xsrfToken, proxyURL, authUser)
 		// #19 自动删会话：出完结果把 gemini.google.com 上留下的这条会话删掉，避免
 		// 用户账号里堆一堆。只登录态能删（要 XSRF），异步 best-effort，不影响响应。
 		//
@@ -2428,7 +2433,8 @@ func probeGemini(prompt, proxyURL string) ProbeResult {
 
 	// probe 是旁路探测，不回写 cookie 健康度：它的失败原因跟 cookie 无关。
 	// 但 at 必须带——否则挂了 cookie 之后连通性探测会一直报 400，假报故障。
-	cookieStr, sapisid := loadCookie()
+	cookieStr, sapisid, releaseCookie := acquireCookie()
+	defer releaseCookie()
 	if tok, e := getXSRF(cookieStr, 0, proxyURL); e == nil && tok != "" {
 		form.Set("at", tok)
 		body = form.Encode()

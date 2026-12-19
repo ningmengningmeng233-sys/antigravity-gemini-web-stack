@@ -29,6 +29,7 @@ export function renderMonitorHtml() {
           <span class="meta-item" id="svcGw">网关检测中</span>
           <span class="meta-item" id="svcRelay">中转检测中</span>
           <span class="meta-item num" id="svcPool">在线池 --</span>
+          <span class="meta-item num" id="svcProxyPool" hidden>出口池 --</span>
           <span class="meta-item num" id="updatedAt">更新 --:--:--</span>
         </div>
       </div>
@@ -253,6 +254,7 @@ export function renderMonitorHtml() {
             <div class="meter-track sm"><div class="meter-fill accent" style="--p:0"></div></div>
           </div>
         </div>
+        <div class="proxy-pool-strip" id="proxyPoolStrip" hidden></div>
         <div class="action-group">
           <button class="btn sm ghost" id="btnPresetNormal" type="button">日常 8/30/400</button>
           <button class="btn sm ghost" id="btnPresetHigh" type="button">多任务 16/60/1200</button>

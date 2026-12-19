@@ -182,7 +182,7 @@ func dispatchMCPCtx(ctx context.Context, req *rpcRequest) *rpcResponse {
 			}
 			return ok(result)
 		case "create_video_task":
-			result, err := mcpCreateVideo(p.Arguments)
+			result, err := mcpCreateVideoCtx(ctx, p.Arguments)
 			if err != nil {
 				return ok(toolTextError("建任务失败: " + err.Error()))
 			}

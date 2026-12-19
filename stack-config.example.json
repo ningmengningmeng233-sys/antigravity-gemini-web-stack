@@ -3,6 +3,7 @@
     "host": "127.0.0.1",
     "port": 8083,
     "exe": "gemini-web2api-go.exe",
+    "_exe_note": "Windows 默认 gemini-web2api-go.exe；macOS/Linux 自动适配为无后缀 gemini-web2api-go",
     "db_path": "data/gemini.db",
     "config_file": "config.json",
     "extra_args": []
@@ -17,8 +18,12 @@
       "GET /v1/models",
       "POST /v1/chat/completions",
       "POST /v1/messages",
+      "POST /v1/responses",
+      "GET /v1beta/models",
+      "POST /v1beta/models/*",
       "POST /mcp"
     ],
+    "_allowed_routes_note": "v3.2.0 默认放行 OpenAI (/v1/chat/completions, /v1/responses)、Anthropic (/v1/messages)、Google GenAI (/v1beta/models/{model}:{generateContent|streamGenerateContent|countTokens}) 与 /mcp；严格拦截 /admin/* 与路径穿越",
     "observability_log_path": "relay-observe.jsonl",
     "observability_max_bytes": 10485760,
     "observability_backup_count": 3,
@@ -45,7 +50,24 @@
       "http://127.0.0.1:10809",
       "http://127.0.0.1:10808"
     ],
-    "fallback": "http://127.0.0.1:7897"
+    "fallback": "http://127.0.0.1:7897",
+    "strict_binding": false,
+    "pool": [],
+    "_pool_example": [
+      {
+        "name": "proxy-hk-1",
+        "url": "http://127.0.0.1:7897",
+        "weight": 1,
+        "enabled": true
+      },
+      {
+        "name": "proxy-jp-2",
+        "url": "socks5://127.0.0.1:10808",
+        "weight": 1,
+        "enabled": true
+      }
+    ],
+    "_pool_note": "在 pool 中配置多代理节点（或设置环境变量 WEBQUOTA_PROXY_POOL_JSON）后，执行 python tools/bootstrap-stack.py sync-gateway --rebalance-proxies 可幂等同步至 8083 并按号分配独立出口"
   },
   "python": {
     "executable": "auto",

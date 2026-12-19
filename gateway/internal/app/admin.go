@@ -388,17 +388,62 @@ func handleAdminProxies(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// /admin/api/proxies/{id}/{action} — PATCH update / DELETE delete / POST reset / POST toggle
+// /admin/api/proxies/rebalance — POST 为启用账号均匀分配专属代理出口。
+func handleAdminProxiesRebalance(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, 405, map[string]string{"error": "method not allowed"})
+		return
+	}
+	force := parseQueryBool(r.URL.Query().Get("force"))
+	if r.Body != nil {
+		body, err := io.ReadAll(io.LimitReader(r.Body, 1<<16))
+		if err != nil {
+			writeJSON(w, 400, map[string]string{"error": "bad body"})
+			return
+		}
+		if trimmed := strings.TrimSpace(string(body)); trimmed != "" {
+			var payload struct {
+				Force *bool `json:"force"`
+			}
+			if err := json.Unmarshal([]byte(trimmed), &payload); err != nil {
+				writeJSON(w, 400, map[string]string{"error": "bad json"})
+				return
+			}
+			if payload.Force != nil {
+				force = force || *payload.Force
+			}
+		}
+	}
+	res := rebalanceAccountProxies(force)
+	logf("[proxy] rebalance force=%v assigned=%d unchanged=%d enabled_accounts=%d enabled_proxies=%d",
+		force, res.Assigned, res.Unchanged, res.EnabledAccounts, res.EnabledProxies)
+	writeJSON(w, 200, res)
+}
+
+func parseQueryBool(s string) bool {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "1", "true", "yes", "on":
+		return true
+	default:
+		return false
+	}
+}
+
+// /admin/api/proxies/{id}/{action} — PATCH update / DELETE delete / POST reset / POST toggle / POST check
 func handleAdminProxyItem(w http.ResponseWriter, r *http.Request) {
-	// /admin/api/proxies/123/(toggle|reset|update|delete)
+	// /admin/api/proxies/123/(toggle|reset|check|update|delete) 或 /admin/api/proxies/rebalance
 	rest := strings.TrimPrefix(r.URL.Path, "/admin/api/proxies/")
+	if strings.Trim(rest, "/") == "rebalance" {
+		handleAdminProxiesRebalance(w, r)
+		return
+	}
 	parts := strings.Split(rest, "/")
-	if len(parts) < 1 {
+	if len(parts) < 1 || parts[0] == "" {
 		writeJSON(w, 404, map[string]string{"error": "missing id"})
 		return
 	}
 	id, err := strconv.ParseInt(parts[0], 10, 64)
-	if err != nil {
+	if err != nil || id <= 0 {
 		writeJSON(w, 400, map[string]string{"error": "bad id"})
 		return
 	}
@@ -416,6 +461,33 @@ func handleAdminProxyItem(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]bool{"ok": true})
 	case "POST":
 		switch action {
+		case "check":
+			resetOnOK := parseQueryBool(r.URL.Query().Get("reset_on_ok"))
+			if r.Body != nil {
+				body, err := io.ReadAll(io.LimitReader(r.Body, 1<<16))
+				if err != nil {
+					writeJSON(w, 400, map[string]string{"error": "bad body"})
+					return
+				}
+				if trimmed := strings.TrimSpace(string(body)); trimmed != "" {
+					var payload struct {
+						ResetOnOK *bool `json:"reset_on_ok"`
+					}
+					if err := json.Unmarshal([]byte(trimmed), &payload); err != nil {
+						writeJSON(w, 400, map[string]string{"error": "bad json"})
+						return
+					}
+					if payload.ResetOnOK != nil {
+						resetOnOK = resetOnOK || *payload.ResetOnOK
+					}
+				}
+			}
+			res, status := checkProxyConnectivity(r.Context(), id, resetOnOK)
+			if status != http.StatusOK {
+				writeJSON(w, status, map[string]string{"error": res.Error})
+				return
+			}
+			writeJSON(w, http.StatusOK, res)
 		case "reset":
 			if err := proxyResetFailures(id); err != nil {
 				writeJSON(w, 500, map[string]string{"error": err.Error()})

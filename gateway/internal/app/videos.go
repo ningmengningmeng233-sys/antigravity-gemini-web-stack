@@ -140,8 +140,11 @@ func handleCreateVideo(w http.ResponseWriter, r *http.Request) {
 	if fileRef != nil {
 		images = append(images, *fileRef)
 	} else if ref := inputReferenceSrc(req["input_reference"]); ref != "" {
-		img, err := materializeImage(ref, "", 1)
+		img, err := materializeImageCtx(r.Context(), ref, "", 1)
 		if err != nil {
+			if r.Context().Err() != nil {
+				return
+			}
 			writeJSON(w, 400, map[string]any{"error": map[string]string{"message": "input_reference: " + err.Error(), "type": "invalid_request_error"}})
 			return
 		}
@@ -242,7 +245,12 @@ func runVideoJobWith(j *videoJob, images []pendingUpload, pin int64, cont *ConvR
 		// An extension stays on the account and conversation of its parent; an exhausted
 		// account is still remembered so new videos skip it.
 		mc.PinAccountID = pin
-		_, _, res, err = videoCall(context.Background(), j.Prompt, promptCtx{Latest: j.Prompt}, mc, nil, images, nil, nil)
+		mc.PinInFlightHeld = true
+		func() {
+			rel := acquireAccountInFlight(pin)
+			defer rel()
+			_, _, res, err = videoCall(context.Background(), j.Prompt, promptCtx{Latest: j.Prompt}, mc, nil, images, nil, nil)
+		}()
 		if errors.Is(err, errVideoQuotaUsed) {
 			markVideoExhausted(pin, videoQuotaReset(err))
 		}
@@ -286,13 +294,17 @@ func callOnVideoAccount(j *videoJob, mc ModelConfig, images []pendingUpload) (*S
 	var res *StreamResult
 	var err error
 	for tries := len(accountList()); tries > 0; tries-- {
-		acct, ok := pickCookieAccountExcept(skip)
+		acct, rel, ok := acquireCookieAccountExcept(skip)
 		if !ok {
 			break
 		}
 		skip[acct.ID] = true
 		mc.PinAccountID = acct.ID
-		_, _, res, err = videoCall(context.Background(), j.Prompt, promptCtx{Latest: j.Prompt}, mc, nil, images, nil, nil)
+		mc.PinInFlightHeld = true
+		func() {
+			defer rel()
+			_, _, res, err = videoCall(context.Background(), j.Prompt, promptCtx{Latest: j.Prompt}, mc, nil, images, nil, nil)
+		}()
 		if err == nil {
 			return res, nil
 		}
@@ -351,8 +363,11 @@ func handleExtendVideo(w http.ResponseWriter, r *http.Request, parentID string) 
 	// e.g. a reference the prompt asks the next part to match.
 	var images []pendingUpload
 	if ref := inputReferenceSrc(req["input_reference"]); ref != "" {
-		img, err := materializeImage(ref, "", 1)
+		img, err := materializeImageCtx(r.Context(), ref, "", 1)
 		if err != nil {
+			if r.Context().Err() != nil {
+				return
+			}
 			writeJSON(w, 400, map[string]any{"error": map[string]string{"message": "input_reference: " + err.Error(), "type": "invalid_request_error"}})
 			return
 		}

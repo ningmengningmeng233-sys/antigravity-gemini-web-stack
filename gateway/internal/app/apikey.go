@@ -113,7 +113,7 @@ func requireAPIKey(next http.HandlerFunc) http.HandlerFunc {
 			return
 		}
 		got := ""
-		if h := r.Header.Get("Authorization"); strings.HasPrefix(h, "Bearer ") {
+		if h := strings.TrimSpace(r.Header.Get("Authorization")); len(h) >= 7 && strings.EqualFold(h[:7], "Bearer ") {
 			got = strings.TrimSpace(h[7:])
 		}
 		if got == "" {

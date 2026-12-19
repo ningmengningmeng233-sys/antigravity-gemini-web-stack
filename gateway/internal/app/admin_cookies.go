@@ -52,25 +52,28 @@ func cookieAcctView(a CookieAccount) map[string]interface{} {
 	case a.LastOkAt == 0:
 		health = "unknown"
 	}
+	pName, pEnabled, pFailCount := proxySummaryByID(a.ProxyID)
 	return map[string]interface{}{
-		"id":           a.ID,
-		"label":        a.Label,
-		"status":       a.Status,
-		"health":       health,
-		"note":         a.Note,
-		"created_at":   a.CreatedAt,
-		"last_used_at": a.LastUsedAt,
-		"last_ok_at":   a.LastOkAt,
-		"last_error":   a.LastError,
-		"fail_count":   a.FailCount,
-		"cookie_count": len(names),
-		"key_cookies":  key,
-		"sapisid_tail": tail,
-		"has_1psidts":  nameSet["__Secure-1PSIDTS"],
-		"has_osid":     nameSet["OSID"],
-		"proxy_id":     a.ProxyID,
-		"proxy_name":   proxyNameByID(a.ProxyID),
-		"authuser":     a.AuthUser,
+		"id":               a.ID,
+		"label":            a.Label,
+		"status":           a.Status,
+		"health":           health,
+		"note":             a.Note,
+		"created_at":       a.CreatedAt,
+		"last_used_at":     a.LastUsedAt,
+		"last_ok_at":       a.LastOkAt,
+		"last_error":       a.LastError,
+		"fail_count":       a.FailCount,
+		"cookie_count":     len(names),
+		"key_cookies":      key,
+		"sapisid_tail":     tail,
+		"has_1psidts":      nameSet["__Secure-1PSIDTS"],
+		"has_osid":         nameSet["OSID"],
+		"proxy_id":         a.ProxyID,
+		"proxy_name":       pName,
+		"proxy_enabled":    pEnabled,
+		"proxy_fail_count": pFailCount,
+		"authuser":         a.AuthUser,
 	}
 }
 
@@ -101,9 +104,13 @@ func handleAdminCookies(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, 400, map[string]string{"error": "bad json"})
 			return
 		}
-		// 先校验再插，免得插进去一条序号不合法的半成品
+		// 先校验再插，免得插进去一条序号或代理绑定不合法的半成品
 		if p.AuthUser < 0 || p.AuthUser > maxAuthUser {
 			writeJSON(w, 400, map[string]string{"error": fmt.Sprintf("账号序号要在 0..%d 之间", maxAuthUser)})
+			return
+		}
+		if p.ProxyID != nil && (*p.ProxyID < 0 || (*p.ProxyID > 0 && !proxyExists(*p.ProxyID))) {
+			writeJSON(w, 400, map[string]string{"error": "invalid or non-existent proxy_id"})
 			return
 		}
 		id, err := accountAdd(p.Label, p.Cookie, p.Note)
@@ -208,13 +215,13 @@ func handleAdminCookieItem(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeJSON(w, 200, map[string]interface{}{"status": next})
-	case http.MethodPatch:
+	case http.MethodPatch, http.MethodPut:
 		var p struct {
 			Label    *string `json:"label"`
 			Note     *string `json:"note"`
 			Status   *string `json:"status"`
 			AuthUser *int    `json:"authuser"`
-			// ProxyID 手动指定绑定的出口（#80），0 = 清掉绑定，下次用到哪个出口再自动绑。
+			// ProxyID 手动指定绑定的出口（#80），0 = 清掉绑定，>0 绑定指定有效代理。
 			ProxyID *int64 `json:"proxy_id"`
 		}
 		body, _ := io.ReadAll(r.Body)
@@ -224,9 +231,15 @@ func handleAdminCookieItem(w http.ResponseWriter, r *http.Request) {
 		}
 		if p.ProxyID != nil {
 			if *p.ProxyID < 0 || (*p.ProxyID > 0 && !proxyExists(*p.ProxyID)) {
-				writeJSON(w, 400, map[string]string{"error": "proxy not found"})
+				writeJSON(w, 400, map[string]string{"error": "invalid or non-existent proxy_id"})
 				return
 			}
+		}
+		if accountByID(id) == nil {
+			writeJSON(w, 404, map[string]string{"error": "account not found"})
+			return
+		}
+		if p.ProxyID != nil {
 			bindAccountProxy(id, *p.ProxyID)
 		}
 		if p.AuthUser != nil {

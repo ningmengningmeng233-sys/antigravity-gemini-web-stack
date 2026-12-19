@@ -304,8 +304,11 @@ func handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 图片先解出来带着，真正上传要等挑完账号和出口（见 streamGenerate）。
-	images, err := collectImages(messages, "")
+	images, err := collectImagesCtx(r.Context(), messages, "")
 	if err != nil {
+		if clientGone(r, "chat.completions", modelName, "", nil, false) {
+			return
+		}
 		writeJSON(w, 400, map[string]interface{}{"error": map[string]string{
 			"message": err.Error(), "type": "invalid_request_error"}})
 		return
@@ -568,8 +571,11 @@ func handleResponses(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	images, err := collectImages(messages, "")
+	images, err := collectImagesCtx(r.Context(), messages, "")
 	if err != nil {
+		if clientGone(r, "responses", modelName, "", nil, false) {
+			return
+		}
 		writeJSON(w, 400, map[string]interface{}{"error": map[string]string{
 			"message": err.Error(), "type": "invalid_request_error"}})
 		return
@@ -582,6 +588,9 @@ func handleResponses(w http.ResponseWriter, r *http.Request) {
 	}
 
 	stream, _ := req["stream"].(bool)
+	if clientGone(r, "responses", modelName, prompt, nil, stream) {
+		return
+	}
 	rid := "resp_" + randHex(16)
 	mid := "msg_" + randHex(12)
 

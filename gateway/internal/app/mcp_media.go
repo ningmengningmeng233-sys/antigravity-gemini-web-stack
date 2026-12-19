@@ -105,6 +105,12 @@ func mcpGenerateMedia(model, prompt string, refs []string, opts ...imageGenOptio
 }
 
 func mcpGenerateMediaCtx(ctx context.Context, model, prompt string, refs []string, opt imageGenOptions) (map[string]interface{}, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	_, mc, err := resolveModel(model)
 	if err != nil {
 		return nil, err
@@ -131,7 +137,7 @@ func mcpGenerateMediaCtx(ctx context.Context, model, prompt string, refs []strin
 	}
 	var images []pendingUpload
 	for i, src := range refs {
-		img, err := materializeImage(src, "", i+1)
+		img, err := materializeImageCtx(ctx, src, "", i+1)
 		if err != nil {
 			return nil, err
 		}
@@ -143,6 +149,9 @@ func mcpGenerateMediaCtx(ctx context.Context, model, prompt string, refs []strin
 	var content []interface{}
 	missingAlpha, lastText := 0, ""
 	for i := 0; i < count; i++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		text, _, res, err := callGemini(ctx, prompt, promptCtx{Latest: prompt}, mc, nil, images, nil, nil)
 		if err != nil {
 			return nil, err
@@ -257,6 +266,16 @@ func getVideoStatusToolDef() map[string]interface{} {
 
 // mcpCreateVideo 跟 POST /v1/videos 同一套校验和任务：尺寸、首帧、全池额度用完时直接报错。
 func mcpCreateVideo(args map[string]interface{}) (map[string]interface{}, error) {
+	return mcpCreateVideoCtx(context.Background(), args)
+}
+
+func mcpCreateVideoCtx(ctx context.Context, args map[string]interface{}) (map[string]interface{}, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	prompt := strings.TrimSpace(getStr(args, "prompt"))
 	if prompt == "" {
 		return nil, fmt.Errorf("prompt 不能为空")
@@ -267,7 +286,7 @@ func mcpCreateVideo(args map[string]interface{}) (map[string]interface{}, error)
 	}
 	var images []pendingUpload
 	if ref := strings.TrimSpace(getStr(args, "input_reference")); ref != "" {
-		img, err := materializeImage(ref, "", 1)
+		img, err := materializeImageCtx(ctx, ref, "", 1)
 		if err != nil {
 			return nil, fmt.Errorf("input_reference: %w", err)
 		}

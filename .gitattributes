@@ -1,0 +1,4 @@
+# Keep shell scripts strictly LF even when cloned on Windows with core.autocrlf=true
+*.sh text eol=lf
+*.cmd text eol=crlf
+*.ps1 text eol=crlf

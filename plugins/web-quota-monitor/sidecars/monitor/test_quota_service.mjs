@@ -112,7 +112,7 @@ test('cooldown 429 signal zeros 5h remaining quota and Pro tier scales baseline 
             items: [
               { id: 10, label: 'Acc-Ultra', status: 'enabled', health: 'ok', authuser: 0 },
               { id: 11, label: 'Acc-Cool-Ultra', status: 'enabled', health: 'ok', authuser: 1 },
-              { id: 16, label: 'Valentin-Pro', status: 'enabled', health: 'ok', authuser: 2 },
+              { id: 16, label: 'Acc-Pro', status: 'enabled', health: 'ok', authuser: 2 },
             ],
           },
         };
@@ -170,8 +170,8 @@ test('createQuotaService never leaks admin token or cookies and supports account
           status: 200,
           data: {
             items: [
-              { id: 10, label: 'Darianeen', status: 'enabled', health: 'ok', has_osid: true, fail_count: 0, cookie: 'SECRET_PSID=abc' },
-              { id: 7, label: '柠檬柠檬', status: 'disabled', health: 'disabled', has_osid: true, fail_count: 0, cookie: 'SECRET_PSID=def' },
+              { id: 10, label: 'Acc-Alpha', status: 'enabled', health: 'ok', has_osid: true, fail_count: 0, cookie: 'SECRET_PSID=abc' },
+              { id: 7, label: 'Acc-Disabled', status: 'disabled', health: 'disabled', has_osid: true, fail_count: 0, cookie: 'SECRET_PSID=def' },
             ],
           },
         };
@@ -254,8 +254,8 @@ function createMockGateway({
   cookies = [
     { id: 10, label: 'Acc-10-Ultra', status: 'enabled', health: 'ok', authuser: 0, has_osid: true, last_used_at: 1_799_999_900, last_ok_at: 1_799_999_500, note: '由浏览器扩展同步' },
     { id: 11, label: 'Acc-11-Ultra', status: 'enabled', health: 'ok', authuser: 1, has_osid: true, last_used_at: 1_799_999_800, last_ok_at: 1_799_999_600, note: '由浏览器扩展同步' },
-    { id: 16, label: 'Valentin-Pro', status: 'disabled', health: 'disabled', authuser: 2, has_osid: true, last_used_at: 0, last_ok_at: 0, note: '由浏览器扩展同步' },
-    { id: 7, label: '柠檬柠檬', status: 'disabled', health: 'disabled', authuser: 0, has_osid: true, last_used_at: 1_799_900_000, last_ok_at: 1_799_900_100, note: '由浏览器扩展同步' },
+    { id: 16, label: 'Acc-16-Pro', status: 'disabled', health: 'disabled', authuser: 2, has_osid: true, last_used_at: 0, last_ok_at: 0, note: '由浏览器扩展同步' },
+    { id: 7, label: 'Acc-7-Disabled', status: 'disabled', health: 'disabled', authuser: 0, has_osid: true, last_used_at: 1_799_900_000, last_ok_at: 1_799_900_100, note: '由浏览器扩展同步' },
   ],
 } = {}) {
   const calls = [];

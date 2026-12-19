@@ -520,8 +520,11 @@ func prepareGemini(w http.ResponseWriter, r *http.Request, model string) (*gemin
 		writeGeminiError(w, 400, err.Error())
 		return nil, false
 	}
-	images, err := collectImages(messages, "")
+	images, err := collectImagesCtx(r.Context(), messages, "")
 	if err != nil {
+		if clientGone(r, "gemini.prepare", modelName, "", nil, false) {
+			return nil, false
+		}
 		writeGeminiError(w, 400, err.Error())
 		return nil, false
 	}

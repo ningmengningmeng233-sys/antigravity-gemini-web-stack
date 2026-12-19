@@ -53,6 +53,99 @@ def _load_sibling_module(mod_name: str, filename: str):
     return mod
 
 
+def _record_observe(
+    handler: Any,
+    config: Any,
+    *,
+    rid: str,
+    attempt: int,
+    route_path: str,
+    features: dict[str, Any],
+    preprocess_ms: float | None,
+    t_req_start: float,
+    status: int,
+    retry_reason: str,
+    result_class: str,
+    cancelled: bool = False,
+    ttfb_sec: float | None = None,
+    first_content_sec: float | None = None,
+    first_emit_sec: float | None = None,
+    total_sec: float | None = None,
+    committed: bool | None = None,
+    stop_reason: str | None = None,
+    final: bool = True,
+) -> None:
+    """Unified observability helper replacing repetitive inline `_emit_observe` boilerplate."""
+    eff_total = total_sec if total_sec is not None else (handler.monotonic_fn() - t_req_start)
+    handler._emit_observe(
+        config,
+        rid=rid,
+        attempt=attempt,
+        final=final,
+        method=handler.command,
+        route=route_path,
+        features=features,
+        preprocess_ms=preprocess_ms,
+        ttfb_event_ms=_round_ms(ttfb_sec),
+        first_content_ms=_round_ms(first_content_sec),
+        first_emit_ms=_round_ms(first_emit_sec),
+        total_ms=_round_ms(eff_total),
+        cancelled=cancelled,
+        status=status,
+        retry_reason=retry_reason,
+        result_class=result_class,
+        committed=committed,
+        stop_reason=stop_reason,
+    )
+
+
+def _send_and_observe_anthropic_error(
+    handler: Any,
+    config: Any,
+    *,
+    rid: str,
+    ledger: RequestAttemptLedger,
+    route_path: str,
+    features: dict[str, Any],
+    preprocess_ms: float | None,
+    t_req_start: float,
+    status: int,
+    error_envelope: dict[str, Any],
+    retry_reason: str,
+    ttfb_sec: float | None = None,
+    result_class: str | None = None,
+    include_stop_reason: bool = False,
+) -> None:
+    cancelled = handler._send_json_error(status, error_envelope)
+    ledger.mark_committed()
+    t_end = handler.monotonic_fn()
+    eff_rc = (
+        result_class
+        if result_class is not None
+        else ("cancelled" if cancelled else _classify_http_status(status))
+    )
+    _record_observe(
+        handler,
+        config,
+        rid=rid,
+        attempt=ledger.attempts_issued,
+        route_path=route_path,
+        features=features,
+        preprocess_ms=preprocess_ms,
+        t_req_start=t_req_start,
+        status=status,
+        retry_reason=retry_reason,
+        result_class=eff_rc,
+        cancelled=cancelled,
+        ttfb_sec=ttfb_sec,
+        first_content_sec=None,
+        first_emit_sec=t_end - t_req_start,
+        total_sec=t_end - t_req_start,
+        committed=ledger.committed,
+        stop_reason=ledger.terminal_stop_reason if include_stop_reason else None,
+    )
+
+
 def _emit_anthropic_early_error(
     handler: Any,
     config: Any,
@@ -66,24 +159,22 @@ def _emit_anthropic_early_error(
     result_class: str,
 ) -> None:
     cancelled = handler._send_json_error(status, error_envelope)
-    t_end = handler.monotonic_fn()
-    handler._emit_observe(
+    elapsed = handler.monotonic_fn() - t_req_start
+    _record_observe(
+        handler,
         config,
         rid=rid,
         attempt=0,
-        final=True,
-        method=handler.command,
-        route=route_path,
+        route_path=route_path,
         features=features,
-        preprocess_ms=_round_ms(t_end - t_req_start),
-        ttfb_event_ms=None,
-        first_content_ms=None,
-        first_emit_ms=_round_ms(t_end - t_req_start),
-        total_ms=_round_ms(t_end - t_req_start),
-        cancelled=cancelled,
+        preprocess_ms=_round_ms(elapsed),
+        t_req_start=t_req_start,
         status=status,
         retry_reason="none",
         result_class=result_class,
+        cancelled=cancelled,
+        first_emit_sec=elapsed,
+        total_sec=elapsed,
     )
 
 
@@ -101,24 +192,19 @@ def _emit_anthropic_cancelled(
     status: int = 499,
 ) -> None:
     ledger.mark_cancelled()
-    t_end = handler.monotonic_fn()
-    handler._emit_observe(
+    _record_observe(
+        handler,
         config,
         rid=rid,
         attempt=ledger.attempts_issued,
-        final=True,
-        method=handler.command,
-        route=route_path,
+        route_path=route_path,
         features=features,
         preprocess_ms=preprocess_ms,
-        ttfb_event_ms=None,
-        first_content_ms=None,
-        first_emit_ms=None,
-        total_ms=_round_ms(t_end - t_req_start),
-        cancelled=True,
+        t_req_start=t_req_start,
         status=status,
         retry_reason=retry_reason,
         result_class="cancelled",
+        cancelled=True,
         committed=ledger.committed,
         stop_reason=ledger.terminal_stop_reason or "cancelled",
     )
@@ -176,28 +262,11 @@ def _open_anthropic_upstream_with_retry(
             and (is_proxy_unavailable_error(err_code, err_body) or is_transient_502_error(err_code, err_body))
         )
         if not can_retry_502:
-            cancelled = handler._send_json_error(err_code, ra.openai_error_to_anthropic(err_code, err_body))
-            ledger.mark_committed()
-            t_end = handler.monotonic_fn()
-            handler._emit_observe(
-                config,
-                rid=rid,
-                attempt=ledger.attempts_issued,
-                final=True,
-                method=handler.command,
-                route=route_path,
-                features=features,
-                preprocess_ms=preprocess_ms,
-                ttfb_event_ms=_round_ms(t_err - t_up_start),
-                first_content_ms=None,
-                first_emit_ms=_round_ms(t_end - t_req_start),
-                total_ms=_round_ms(t_end - t_req_start),
-                cancelled=cancelled,
-                status=err_code,
-                retry_reason="none",
-                result_class="cancelled" if cancelled else _classify_http_status(err_code),
-                committed=ledger.committed,
-                stop_reason=ledger.terminal_stop_reason,
+            _send_and_observe_anthropic_error(
+                handler, config, rid=rid, ledger=ledger, route_path=route_path, features=features,
+                preprocess_ms=preprocess_ms, t_req_start=t_req_start, status=err_code,
+                error_envelope=ra.openai_error_to_anthropic(err_code, err_body),
+                retry_reason="none", ttfb_sec=t_err - t_up_start, include_stop_reason=True,
             )
             return None, t_up_start, retry_reason
 
@@ -210,43 +279,19 @@ def _open_anthropic_upstream_with_retry(
             if delay > 0.0:
                 if not ledger.has_budget_for_wait(delay, handler.monotonic_fn()):
                     ledger.stop_retries("deadline_exceeded")
-                    cancelled = handler._send_json_error(err_code, ra.openai_error_to_anthropic(err_code, err_body))
-                    ledger.mark_committed()
-                    t_end = handler.monotonic_fn()
-                    handler._emit_observe(
-                        config,
-                        rid=rid,
-                        attempt=ledger.attempts_issued,
-                        final=True,
-                        method=handler.command,
-                        route=route_path,
-                        features=features,
-                        preprocess_ms=preprocess_ms,
-                        ttfb_event_ms=_round_ms(t_err - t_up_start),
-                        first_content_ms=None,
-                        first_emit_ms=_round_ms(t_end - t_req_start),
-                        total_ms=_round_ms(t_end - t_req_start),
-                        cancelled=cancelled,
-                        status=err_code,
-                        retry_reason="deadline_exceeded",
-                        result_class="cancelled" if cancelled else _classify_http_status(err_code),
-                        committed=ledger.committed,
-                        stop_reason=ledger.terminal_stop_reason,
+                    _send_and_observe_anthropic_error(
+                        handler, config, rid=rid, ledger=ledger, route_path=route_path, features=features,
+                        preprocess_ms=preprocess_ms, t_req_start=t_req_start, status=err_code,
+                        error_envelope=ra.openai_error_to_anthropic(err_code, err_body),
+                        retry_reason="deadline_exceeded", ttfb_sec=t_err - t_up_start, include_stop_reason=True,
                     )
                     return None, t_up_start, retry_reason
                 time.sleep(delay)
 
         if _client_already_disconnected(handler, ledger):
             _emit_anthropic_cancelled(
-                handler,
-                config,
-                rid=rid,
-                ledger=ledger,
-                route_path=route_path,
-                features=features,
-                preprocess_ms=preprocess_ms,
-                t_req_start=t_req_start,
-                retry_reason=retry_reason,
+                handler, config, rid=rid, ledger=ledger, route_path=route_path, features=features,
+                preprocess_ms=preprocess_ms, t_req_start=t_req_start, retry_reason=retry_reason,
             )
             return None, t_up_start, retry_reason
 
@@ -254,28 +299,11 @@ def _open_anthropic_upstream_with_retry(
         retry_timeout = ledger.effective_timeout(config.upstream_timeout_sec, t_retry_start)
         if not ledger.can_retry("502_retry", t_retry_start) or retry_timeout <= 0.0:
             ledger.stop_retries("deadline_exceeded")
-            cancelled = handler._send_json_error(err_code, ra.openai_error_to_anthropic(err_code, err_body))
-            ledger.mark_committed()
-            t_end = handler.monotonic_fn()
-            handler._emit_observe(
-                config,
-                rid=rid,
-                attempt=ledger.attempts_issued,
-                final=True,
-                method=handler.command,
-                route=route_path,
-                features=features,
-                preprocess_ms=preprocess_ms,
-                ttfb_event_ms=_round_ms(t_err - t_up_start),
-                first_content_ms=None,
-                first_emit_ms=_round_ms(t_end - t_req_start),
-                total_ms=_round_ms(t_end - t_req_start),
-                cancelled=cancelled,
-                status=err_code,
-                retry_reason="deadline_exceeded",
-                result_class="cancelled" if cancelled else _classify_http_status(err_code),
-                committed=ledger.committed,
-                stop_reason=ledger.terminal_stop_reason,
+            _send_and_observe_anthropic_error(
+                handler, config, rid=rid, ledger=ledger, route_path=route_path, features=features,
+                preprocess_ms=preprocess_ms, t_req_start=t_req_start, status=err_code,
+                error_envelope=ra.openai_error_to_anthropic(err_code, err_body),
+                retry_reason="deadline_exceeded", ttfb_sec=t_err - t_up_start, include_stop_reason=True,
             )
             return None, t_up_start, retry_reason
 
@@ -291,105 +319,39 @@ def _open_anthropic_upstream_with_retry(
                 rc = r_err.code
             finally:
                 r_err.close()
-            cancelled = handler._send_json_error(rc, ra.openai_error_to_anthropic(rc, rb))
-            ledger.mark_committed()
-            t_end = handler.monotonic_fn()
-            handler._emit_observe(
-                config,
-                rid=rid,
-                attempt=ledger.attempts_issued,
-                final=True,
-                method=handler.command,
-                route=route_path,
-                features=features,
-                preprocess_ms=preprocess_ms,
-                ttfb_event_ms=_round_ms(t_end - t_up_start),
-                first_content_ms=None,
-                first_emit_ms=_round_ms(t_end - t_req_start),
-                total_ms=_round_ms(t_end - t_req_start),
-                cancelled=cancelled,
-                status=rc,
-                retry_reason=retry_reason,
-                result_class="cancelled" if cancelled else _classify_http_status(rc),
-                committed=ledger.committed,
+            _send_and_observe_anthropic_error(
+                handler, config, rid=rid, ledger=ledger, route_path=route_path, features=features,
+                preprocess_ms=preprocess_ms, t_req_start=t_req_start, status=rc,
+                error_envelope=ra.openai_error_to_anthropic(rc, rb),
+                retry_reason=retry_reason, ttfb_sec=handler.monotonic_fn() - t_up_start,
             )
             return None, t_up_start, retry_reason
         except _ClientDisconnectedError:
             _emit_anthropic_cancelled(
-                handler,
-                config,
-                rid=rid,
-                ledger=ledger,
-                route_path=route_path,
-                features=features,
-                preprocess_ms=preprocess_ms,
-                t_req_start=t_req_start,
-                retry_reason=retry_reason,
+                handler, config, rid=rid, ledger=ledger, route_path=route_path, features=features,
+                preprocess_ms=preprocess_ms, t_req_start=t_req_start, retry_reason=retry_reason,
             )
             return None, t_up_start, retry_reason
         except OSError as r_err:
-            cancelled = handler._send_json_error(
-                502, ra.make_anthropic_error(502, f"relay cannot reach local interface: {r_err}")
-            )
-            ledger.mark_committed()
-            t_end = handler.monotonic_fn()
-            handler._emit_observe(
-                config,
-                rid=rid,
-                attempt=ledger.attempts_issued,
-                final=True,
-                method=handler.command,
-                route=route_path,
-                features=features,
-                preprocess_ms=preprocess_ms,
-                ttfb_event_ms=None,
-                first_content_ms=None,
-                first_emit_ms=_round_ms(t_end - t_req_start),
-                total_ms=_round_ms(t_end - t_req_start),
-                cancelled=cancelled,
-                status=502,
-                retry_reason=retry_reason,
-                result_class="upstream_connect_error",
-                committed=ledger.committed,
+            _send_and_observe_anthropic_error(
+                handler, config, rid=rid, ledger=ledger, route_path=route_path, features=features,
+                preprocess_ms=preprocess_ms, t_req_start=t_req_start, status=502,
+                error_envelope=ra.make_anthropic_error(502, f"relay cannot reach local interface: {r_err}"),
+                retry_reason=retry_reason, result_class="upstream_connect_error",
             )
             return None, t_up_start, retry_reason
     except _ClientDisconnectedError:
         _emit_anthropic_cancelled(
-            handler,
-            config,
-            rid=rid,
-            ledger=ledger,
-            route_path=route_path,
-            features=features,
-            preprocess_ms=preprocess_ms,
-            t_req_start=t_req_start,
-            retry_reason="none",
+            handler, config, rid=rid, ledger=ledger, route_path=route_path, features=features,
+            preprocess_ms=preprocess_ms, t_req_start=t_req_start, retry_reason="none",
         )
         return None, t_up_start, retry_reason
     except OSError as err:
-        cancelled = handler._send_json_error(
-            502, ra.make_anthropic_error(502, f"relay cannot reach local interface: {err}")
-        )
-        ledger.mark_committed()
-        t_end = handler.monotonic_fn()
-        handler._emit_observe(
-            config,
-            rid=rid,
-            attempt=ledger.attempts_issued,
-            final=True,
-            method=handler.command,
-            route=route_path,
-            features=features,
-            preprocess_ms=preprocess_ms,
-            ttfb_event_ms=None,
-            first_content_ms=None,
-            first_emit_ms=_round_ms(t_end - t_req_start),
-            total_ms=_round_ms(t_end - t_req_start),
-            cancelled=cancelled,
-            status=502,
-            retry_reason="none",
-            result_class="upstream_connect_error",
-            committed=ledger.committed,
+        _send_and_observe_anthropic_error(
+            handler, config, rid=rid, ledger=ledger, route_path=route_path, features=features,
+            preprocess_ms=preprocess_ms, t_req_start=t_req_start, status=502,
+            error_envelope=ra.make_anthropic_error(502, f"relay cannot reach local interface: {err}"),
+            retry_reason="none", result_class="upstream_connect_error",
         )
         return None, t_up_start, retry_reason
 
@@ -472,7 +434,6 @@ def _stream_anthropic_sse(
             cancelled = True
             ledger.mark_cancelled()
 
-    t_end = handler.monotonic_fn()
     if cancelled:
         final_rc = "cancelled"
     elif translator.saw_error:
@@ -481,23 +442,22 @@ def _stream_anthropic_sse(
         final_rc = "incomplete_stream"
     else:
         final_rc = "ok"
-    handler._emit_observe(
+    _record_observe(
+        handler,
         config,
         rid=rid,
         attempt=ledger.attempts_issued,
-        final=True,
-        method=handler.command,
-        route=route_path,
+        route_path=route_path,
         features=features,
         preprocess_ms=preprocess_ms,
-        ttfb_event_ms=_round_ms(t_first_event - t_up_start) if t_first_event is not None else None,
-        first_content_ms=_round_ms(t_first_event - t_up_start) if t_first_event is not None else None,
-        first_emit_ms=_round_ms(t_first_emit - t_req_start) if t_first_emit is not None else None,
-        total_ms=_round_ms(t_end - t_req_start),
-        cancelled=cancelled,
+        t_req_start=t_req_start,
         status=200,
         retry_reason=retry_reason,
         result_class=final_rc,
+        cancelled=cancelled,
+        ttfb_sec=(t_first_event - t_up_start) if t_first_event is not None else None,
+        first_content_sec=(t_first_event - t_up_start) if t_first_event is not None else None,
+        first_emit_sec=(t_first_emit - t_req_start) if t_first_emit is not None else None,
         committed=ledger.committed,
         stop_reason=ledger.terminal_stop_reason,
     )
@@ -521,47 +481,22 @@ def _handle_anthropic_nonstream(
     filter_nonstream_body,
 ) -> None:
     t_head = handler.monotonic_fn()
+    ttfb = t_head - t_up_start
     try:
         with upstream_resp:
             raw_up = upstream_resp.read()
     except _ClientDisconnectedError:
         _emit_anthropic_cancelled(
-            handler,
-            config,
-            rid=rid,
-            ledger=ledger,
-            route_path=route_path,
-            features=features,
-            preprocess_ms=preprocess_ms,
-            t_req_start=t_req_start,
-            retry_reason=retry_reason,
-            status=499,
+            handler, config, rid=rid, ledger=ledger, route_path=route_path, features=features,
+            preprocess_ms=preprocess_ms, t_req_start=t_req_start, retry_reason=retry_reason, status=499,
         )
         return
     except (OSError, http.client.HTTPException) as err:
-        cancelled = handler._send_json_error(
-            502, ra.make_anthropic_error(502, f"upstream read error: {err}")
-        )
-        ledger.mark_committed()
-        t_end = handler.monotonic_fn()
-        handler._emit_observe(
-            config,
-            rid=rid,
-            attempt=ledger.attempts_issued,
-            final=True,
-            method=handler.command,
-            route=route_path,
-            features=features,
-            preprocess_ms=preprocess_ms,
-            ttfb_event_ms=_round_ms(t_head - t_up_start),
-            first_content_ms=None,
-            first_emit_ms=_round_ms(t_end - t_req_start),
-            total_ms=_round_ms(t_end - t_req_start),
-            cancelled=cancelled,
-            status=502,
-            retry_reason=retry_reason,
-            result_class="cancelled" if cancelled else "upstream_connect_error",
-            committed=ledger.committed,
+        _send_and_observe_anthropic_error(
+            handler, config, rid=rid, ledger=ledger, route_path=route_path, features=features,
+            preprocess_ms=preprocess_ms, t_req_start=t_req_start, status=502,
+            error_envelope=ra.make_anthropic_error(502, f"upstream read error: {err}"),
+            retry_reason=retry_reason, ttfb_sec=ttfb, result_class="upstream_connect_error",
         )
         return
 
@@ -569,75 +504,27 @@ def _handle_anthropic_nonstream(
     try:
         oa_obj = json.loads(raw_up.decode("utf-8"))
     except (UnicodeDecodeError, ValueError):
-        cancelled = handler._send_json_error(502, ra.make_anthropic_error(502, "Upstream returned invalid JSON."))
-        ledger.mark_committed()
-        t_end = handler.monotonic_fn()
-        handler._emit_observe(
-            config,
-            rid=rid,
-            attempt=ledger.attempts_issued,
-            final=True,
-            method=handler.command,
-            route=route_path,
-            features=features,
-            preprocess_ms=preprocess_ms,
-            ttfb_event_ms=_round_ms(t_head - t_up_start),
-            first_content_ms=None,
-            first_emit_ms=_round_ms(t_end - t_req_start),
-            total_ms=_round_ms(t_end - t_req_start),
-            cancelled=cancelled,
-            status=502,
-            retry_reason=retry_reason,
-            result_class="cancelled" if cancelled else "upstream_502",
-            committed=ledger.committed,
+        _send_and_observe_anthropic_error(
+            handler, config, rid=rid, ledger=ledger, route_path=route_path, features=features,
+            preprocess_ms=preprocess_ms, t_req_start=t_req_start, status=502,
+            error_envelope=ra.make_anthropic_error(502, "Upstream returned invalid JSON."),
+            retry_reason=retry_reason, ttfb_sec=ttfb,
         )
         return
     if not isinstance(oa_obj, dict):
-        cancelled = handler._send_json_error(502, ra.make_anthropic_error(502, "Upstream returned non-object JSON."))
-        ledger.mark_committed()
-        t_end = handler.monotonic_fn()
-        handler._emit_observe(
-            config,
-            rid=rid,
-            attempt=ledger.attempts_issued,
-            final=True,
-            method=handler.command,
-            route=route_path,
-            features=features,
-            preprocess_ms=preprocess_ms,
-            ttfb_event_ms=_round_ms(t_head - t_up_start),
-            first_content_ms=None,
-            first_emit_ms=_round_ms(t_end - t_req_start),
-            total_ms=_round_ms(t_end - t_req_start),
-            cancelled=cancelled,
-            status=502,
-            retry_reason=retry_reason,
-            result_class="cancelled" if cancelled else "upstream_502",
-            committed=ledger.committed,
+        _send_and_observe_anthropic_error(
+            handler, config, rid=rid, ledger=ledger, route_path=route_path, features=features,
+            preprocess_ms=preprocess_ms, t_req_start=t_req_start, status=502,
+            error_envelope=ra.make_anthropic_error(502, "Upstream returned non-object JSON."),
+            retry_reason=retry_reason, ttfb_sec=ttfb,
         )
         return
     if "error" in oa_obj and oa_obj["error"] and "choices" not in oa_obj:
-        cancelled = handler._send_json_error(502, ra.openai_error_to_anthropic(502, raw_up))
-        ledger.mark_committed()
-        t_end = handler.monotonic_fn()
-        handler._emit_observe(
-            config,
-            rid=rid,
-            attempt=ledger.attempts_issued,
-            final=True,
-            method=handler.command,
-            route=route_path,
-            features=features,
-            preprocess_ms=preprocess_ms,
-            ttfb_event_ms=_round_ms(t_head - t_up_start),
-            first_content_ms=None,
-            first_emit_ms=_round_ms(t_end - t_req_start),
-            total_ms=_round_ms(t_end - t_req_start),
-            cancelled=cancelled,
-            status=502,
-            retry_reason=retry_reason,
-            result_class="cancelled" if cancelled else "upstream_502",
-            committed=ledger.committed,
+        _send_and_observe_anthropic_error(
+            handler, config, rid=rid, ledger=ledger, route_path=route_path, features=features,
+            preprocess_ms=preprocess_ms, t_req_start=t_req_start, status=502,
+            error_envelope=ra.openai_error_to_anthropic(502, raw_up),
+            retry_reason=retry_reason, ttfb_sec=ttfb,
         )
         return
 
@@ -650,23 +537,23 @@ def _handle_anthropic_nonstream(
     cancelled = handler._send_json_error(200, anth_msg)
     ledger.mark_committed()
     t_end = handler.monotonic_fn()
-    handler._emit_observe(
+    _record_observe(
+        handler,
         config,
         rid=rid,
         attempt=ledger.attempts_issued,
-        final=True,
-        method=handler.command,
-        route=route_path,
+        route_path=route_path,
         features=features,
         preprocess_ms=preprocess_ms,
-        ttfb_event_ms=_round_ms(t_head - t_up_start),
-        first_content_ms=_round_ms(t_head - t_up_start),
-        first_emit_ms=_round_ms(t_end - t_req_start),
-        total_ms=_round_ms(t_end - t_req_start),
-        cancelled=cancelled,
+        t_req_start=t_req_start,
         status=200,
         retry_reason=retry_reason,
         result_class="cancelled" if cancelled else "ok",
+        cancelled=cancelled,
+        ttfb_sec=ttfb,
+        first_content_sec=ttfb,
+        first_emit_sec=t_end - t_req_start,
+        total_sec=t_end - t_req_start,
         committed=ledger.committed,
     )
 
@@ -694,29 +581,16 @@ def handle_anthropic_messages(
     auth_ok, auth_msg = ra.verify_anthropic_auth(handler.headers, config.api_key)
     if not auth_ok:
         _emit_anthropic_early_error(
-            handler,
-            config,
-            rid=rid,
-            route_path=route_path,
-            features=empty_feats,
-            t_req_start=t_req_start,
-            status=401,
-            error_envelope=ra.make_anthropic_error(401, auth_msg),
-            result_class="unauthorized",
+            handler, config, rid=rid, route_path=route_path, features=empty_feats, t_req_start=t_req_start,
+            status=401, error_envelope=ra.make_anthropic_error(401, auth_msg), result_class="unauthorized",
         )
         return
 
     raw_body, ok = handler._read_request_body()
     if not ok or not raw_body:
         _emit_anthropic_early_error(
-            handler,
-            config,
-            rid=rid,
-            route_path=route_path,
-            features=empty_feats,
-            t_req_start=t_req_start,
-            status=400,
-            error_envelope=ra.make_anthropic_error(400, "Invalid or empty JSON request body."),
+            handler, config, rid=rid, route_path=route_path, features=empty_feats, t_req_start=t_req_start,
+            status=400, error_envelope=ra.make_anthropic_error(400, "Invalid or empty JSON request body."),
             result_class="invalid_request",
         )
         return
@@ -725,14 +599,8 @@ def handle_anthropic_messages(
         req_obj = json.loads(raw_body.decode("utf-8"))
     except (UnicodeDecodeError, ValueError):
         _emit_anthropic_early_error(
-            handler,
-            config,
-            rid=rid,
-            route_path=route_path,
-            features=empty_feats,
-            t_req_start=t_req_start,
-            status=400,
-            error_envelope=ra.make_anthropic_error(400, "Malformed JSON request body."),
+            handler, config, rid=rid, route_path=route_path, features=empty_feats, t_req_start=t_req_start,
+            status=400, error_envelope=ra.make_anthropic_error(400, "Malformed JSON request body."),
             result_class="invalid_request",
         )
         return
@@ -741,15 +609,8 @@ def handle_anthropic_messages(
     if err_tuple is not None or openai_payload is None or meta is None:
         err_status, err_env = err_tuple if err_tuple is not None else (400, ra.make_anthropic_error(400, "Invalid request."))
         _emit_anthropic_early_error(
-            handler,
-            config,
-            rid=rid,
-            route_path=route_path,
-            features=empty_feats,
-            t_req_start=t_req_start,
-            status=err_status,
-            error_envelope=err_env,
-            result_class="invalid_request",
+            handler, config, rid=rid, route_path=route_path, features=empty_feats, t_req_start=t_req_start,
+            status=err_status, error_envelope=err_env, result_class="invalid_request",
         )
         return
 
@@ -778,21 +639,14 @@ def handle_anthropic_messages(
         features["budget_telemetry"] = budget_telem
     if overflow_err is not None:
         _emit_anthropic_early_error(
-            handler,
-            config,
-            rid=rid,
-            route_path=route_path,
-            features=features,
-            t_req_start=t_req_start,
+            handler, config, rid=rid, route_path=route_path, features=features, t_req_start=t_req_start,
             status=400,
             error_envelope=ra.openai_error_to_anthropic(400, json.dumps(overflow_err, ensure_ascii=False)),
             result_class="context_overflow_400",
         )
         return
 
-    t_pre_done = handler.monotonic_fn()
-    preprocess_ms = _round_ms(t_pre_done - t_req_start)
-
+    preprocess_ms = _round_ms(handler.monotonic_fn() - t_req_start)
     ledger = RequestAttemptLedger(
         rid=rid,
         max_relay_attempts=2,
@@ -802,16 +656,8 @@ def handle_anthropic_messages(
     ledger.record_attempt()
 
     upstream_resp, t_up_start, retry_reason = _open_anthropic_upstream_with_retry(
-        handler,
-        config,
-        ra,
-        openai_body,
-        rid=rid,
-        ledger=ledger,
-        route_path=route_path,
-        features=features,
-        preprocess_ms=preprocess_ms,
-        t_req_start=t_req_start,
+        handler, config, ra, openai_body, rid=rid, ledger=ledger, route_path=route_path,
+        features=features, preprocess_ms=preprocess_ms, t_req_start=t_req_start,
     )
     if upstream_resp is None:
         return
@@ -825,74 +671,28 @@ def handle_anthropic_messages(
                 err_raw = upstream_resp.read()
         except _ClientDisconnectedError:
             _emit_anthropic_cancelled(
-                handler,
-                config,
-                rid=rid,
-                ledger=ledger,
-                route_path=route_path,
-                features=features,
-                preprocess_ms=preprocess_ms,
-                t_req_start=t_req_start,
-                retry_reason=retry_reason,
-                status=499,
+                handler, config, rid=rid, ledger=ledger, route_path=route_path, features=features,
+                preprocess_ms=preprocess_ms, t_req_start=t_req_start, retry_reason=retry_reason, status=499,
             )
             return
-        cancelled = handler._send_json_error(status, ra.openai_error_to_anthropic(status, err_raw))
-        ledger.mark_committed()
-        t_end = handler.monotonic_fn()
-        handler._emit_observe(
-            config,
-            rid=rid,
-            attempt=ledger.attempts_issued,
-            final=True,
-            method=handler.command,
-            route=route_path,
-            features=features,
-            preprocess_ms=preprocess_ms,
-            ttfb_event_ms=_round_ms(t_end - t_up_start),
-            first_content_ms=None,
-            first_emit_ms=_round_ms(t_end - t_req_start),
-            total_ms=_round_ms(t_end - t_req_start),
-            cancelled=cancelled,
-            status=status,
-            retry_reason=retry_reason,
-            result_class="cancelled" if cancelled else _classify_http_status(status),
-            committed=ledger.committed,
+        _send_and_observe_anthropic_error(
+            handler, config, rid=rid, ledger=ledger, route_path=route_path, features=features,
+            preprocess_ms=preprocess_ms, t_req_start=t_req_start, status=status,
+            error_envelope=ra.openai_error_to_anthropic(status, err_raw),
+            retry_reason=retry_reason, ttfb_sec=handler.monotonic_fn() - t_up_start,
         )
         return
 
     if meta.stream and "text/event-stream" in ct:
         _stream_anthropic_sse(
-            handler,
-            upstream_resp,
-            config,
-            ra,
-            meta,
-            rid=rid,
-            ledger=ledger,
-            route_path=route_path,
-            features=features,
-            preprocess_ms=preprocess_ms,
-            t_req_start=t_req_start,
-            t_up_start=t_up_start,
-            retry_reason=retry_reason,
-            make_cite_pipeline=make_cite_pipeline,
+            handler, upstream_resp, config, ra, meta, rid=rid, ledger=ledger, route_path=route_path,
+            features=features, preprocess_ms=preprocess_ms, t_req_start=t_req_start, t_up_start=t_up_start,
+            retry_reason=retry_reason, make_cite_pipeline=make_cite_pipeline,
         )
         return
 
     _handle_anthropic_nonstream(
-        handler,
-        upstream_resp,
-        config,
-        ra,
-        meta,
-        rid=rid,
-        ledger=ledger,
-        route_path=route_path,
-        features=features,
-        preprocess_ms=preprocess_ms,
-        t_req_start=t_req_start,
-        t_up_start=t_up_start,
-        retry_reason=retry_reason,
-        filter_nonstream_body=filter_nonstream_body,
+        handler, upstream_resp, config, ra, meta, rid=rid, ledger=ledger, route_path=route_path,
+        features=features, preprocess_ms=preprocess_ms, t_req_start=t_req_start, t_up_start=t_up_start,
+        retry_reason=retry_reason, filter_nonstream_body=filter_nonstream_body,
     )

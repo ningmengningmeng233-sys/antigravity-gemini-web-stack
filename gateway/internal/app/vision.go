@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"encoding/base64"
 	"fmt"
 	"io"
@@ -46,11 +47,21 @@ type pendingUpload struct {
 // agent 用工具看的截图越积越多，一律报错的话会话撞上上限后每一轮都失败；
 // 丢掉的只是最早的几张历史图。返回的附件仍按出现顺序。
 func collectImages(messages []map[string]interface{}, proxyURL string) ([]pendingUpload, error) {
+	return collectImagesCtx(context.Background(), messages, proxyURL)
+}
+
+func collectImagesCtx(ctx context.Context, messages []map[string]interface{}, proxyURL string) ([]pendingUpload, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	all := listInputAttachments(messages)
 	latest := len(messages) - 1
 	var picked []pendingUpload // 从新往旧
 	totalBytes, dropped := 0, 0
 	for i := len(all) - 1; i >= 0; i-- {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		a := all[i]
 		current := a.msg == latest
 		if len(picked) >= maxAttachmentFiles {
@@ -62,7 +73,7 @@ func collectImages(messages []map[string]interface{}, proxyURL string) ([]pendin
 				return nil, fmt.Errorf("at most %d attachments in the latest message", maxAttachmentFiles)
 			}
 		}
-		file, err := loadInputAttachment(a, proxyURL, i+1)
+		file, err := loadInputAttachmentCtx(ctx, a, proxyURL, i+1)
 		if err != nil {
 			return nil, err
 		}
@@ -151,6 +162,10 @@ func listInputAttachments(messages []map[string]interface{}) []inputAttachment {
 // loadInputAttachment 把一段附件解码（http(s) 图片会下载）成待上传的字节。
 // idx 从 1 数，用在报错和默认文件名里。
 func loadInputAttachment(a inputAttachment, proxyURL string, idx int) (pendingUpload, error) {
+	return loadInputAttachmentCtx(context.Background(), a, proxyURL, idx)
+}
+
+func loadInputAttachmentCtx(ctx context.Context, a inputAttachment, proxyURL string, idx int) (pendingUpload, error) {
 	switch a.typ {
 	case "input_audio":
 		audio, ok := a.part["input_audio"].(map[string]interface{})
@@ -171,7 +186,7 @@ func loadInputAttachment(a inputAttachment, proxyURL string, idx int) (pendingUp
 		// 跳过的话模型看不到图、客户端也不知道，所以明确报错（input_file 同理）。
 		return pendingUpload{}, fmt.Errorf("image %d: file_id is unsupported; supply image_url as a data URL or an http(s) URL", idx)
 	}
-	return materializeImage(a.src, proxyURL, idx)
+	return materializeImageCtx(ctx, a.src, proxyURL, idx)
 }
 
 func firstNonEmpty(vals ...string) string {
@@ -185,11 +200,20 @@ func firstNonEmpty(vals ...string) string {
 
 // materializeImage 把一个图片来源变成待上传的字节。
 func materializeImage(src, proxyURL string, idx int) (pendingUpload, error) {
+	return materializeImageCtx(context.Background(), src, proxyURL, idx)
+}
+
+func materializeImageCtx(ctx context.Context, src, proxyURL string, idx int) (pendingUpload, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return pendingUpload{}, err
+		}
+	}
 	if strings.HasPrefix(src, "data:") {
 		return decodeDataURL(src, idx)
 	}
 	if strings.HasPrefix(src, "http://") || strings.HasPrefix(src, "https://") {
-		return fetchImage(src, proxyURL, idx)
+		return fetchImageCtx(ctx, src, proxyURL, idx)
 	}
 	return pendingUpload{}, fmt.Errorf("image %d: unsupported source (want a data: URL or http(s) link)", idx)
 }
@@ -223,10 +247,17 @@ func decodeDataURL(src string, idx int) (pendingUpload, error) {
 // fetchImage 下载远程图片。走跟正式请求同一个出口：图从别的 IP 拉、对话从这个 IP 发，
 // 除了慢一点没别的好处，还多暴露一个出口。
 func fetchImage(src, proxyURL string, idx int) (pendingUpload, error) {
+	return fetchImageCtx(context.Background(), src, proxyURL, idx)
+}
+
+func fetchImageCtx(ctx context.Context, src, proxyURL string, idx int) (pendingUpload, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	var body []byte
 	var ctype string
 	if proxyURL != "" {
-		req, err := http.NewRequest("GET", src, nil)
+		req, err := http.NewRequestWithContext(ctx, "GET", src, nil)
 		if err != nil {
 			return pendingUpload{}, err
 		}
@@ -245,7 +276,7 @@ func fetchImage(src, proxyURL string, idx int) (pendingUpload, error) {
 			return pendingUpload{}, err
 		}
 	} else {
-		req, err := fhttp.NewRequest("GET", src, nil)
+		req, err := fhttp.NewRequestWithContext(ctx, "GET", src, nil)
 		if err != nil {
 			return pendingUpload{}, err
 		}

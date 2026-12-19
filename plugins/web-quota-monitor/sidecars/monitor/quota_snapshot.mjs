@@ -711,3 +711,154 @@ export function computeAccountCapabilities({ account, dbAcc, webQuota }) {
   }
   return out;
 }
+
+export const PROXY_DEGRADED_FAIL_THRESHOLD = 3;
+
+function parseOptionalBool(val) {
+  if (val === undefined || val === null) return null;
+  if (typeof val === 'boolean') return val;
+  if (typeof val === 'number') return val !== 0;
+  const s = String(val).trim().toLowerCase();
+  if (!s) return null;
+  if (['false', '0', 'no', 'disabled', 'off'].includes(s)) return false;
+  return true;
+}
+
+export function classifyProxyStatus({ enabled = true, failCount = 0, rawStatus = '', bound = true } = {}) {
+  if (!bound) return 'unbound';
+  if (!enabled) return 'disabled';
+  const raw = String(rawStatus || '').trim().toLowerCase();
+  if (Number(failCount || 0) >= PROXY_DEGRADED_FAIL_THRESHOLD) return 'degraded';
+  if (raw && !['ok', 'healthy', 'enabled', 'active'].includes(raw)) return 'degraded';
+  return 'healthy';
+}
+
+export function normalizeProxyRecord(rawProxy = {}, boundCounts = null) {
+  const numId = Number(rawProxy?.id);
+  const id = Number.isFinite(numId) && numId > 0 ? numId : 0;
+  const name = String(rawProxy?.name || (id > 0 ? `#${id}` : '')).trim() || '未命名出口';
+  const parsedEnabled = parseOptionalBool(rawProxy?.enabled);
+  const enabled = parsedEnabled === null ? true : parsedEnabled;
+  const failCount = Math.max(0, Number(rawProxy?.failCount ?? rawProxy?.fail_count ?? 0) || 0);
+  const lastError = String(rawProxy?.lastError ?? rawProxy?.last_error ?? '');
+  const status = classifyProxyStatus({
+    enabled,
+    failCount,
+    rawStatus: rawProxy?.status,
+    bound: true,
+  });
+  const boundCount = boundCounts instanceof Map && id > 0
+    ? (boundCounts.get(id) || 0)
+    : Math.max(0, Number(rawProxy?.boundCount || 0) || 0);
+
+  return {
+    id,
+    name,
+    enabled,
+    failCount,
+    status,
+    lastError,
+    boundCount,
+  };
+}
+
+/**
+ * Resolve per-account proxy binding from /admin/api/cookies fields,
+ * merged proxy pool map, and read-only gemini.db accounts.proxy_id fallback.
+ */
+export function resolveAccountProxyBinding(rawAccount = {}, { proxyById = null, dbProxyId = null } = {}) {
+  const hasRawId = rawAccount?.proxy_id !== undefined
+    && rawAccount?.proxy_id !== null
+    && Number.isFinite(Number(rawAccount.proxy_id));
+  const rawPid = hasRawId ? Number(rawAccount.proxy_id) : null;
+  const fallbackPid = dbProxyId !== undefined && dbProxyId !== null && Number.isFinite(Number(dbProxyId))
+    ? Number(dbProxyId)
+    : 0;
+  const proxyId = hasRawId ? Math.max(0, rawPid) : Math.max(0, fallbackPid);
+  const rawName = String(rawAccount?.proxy_name ?? '').trim();
+
+  let matched = null;
+  if (proxyById instanceof Map) {
+    if (proxyId > 0 && proxyById.has(proxyId)) {
+      matched = proxyById.get(proxyId);
+    } else if (rawName) {
+      for (const p of proxyById.values()) {
+        if (p && p.name === rawName) {
+          matched = p;
+          break;
+        }
+      }
+    }
+  }
+
+  const hasBinding = proxyId > 0 || Boolean(rawName);
+  if (!hasBinding) {
+    return {
+      id: null,
+      name: '',
+      enabled: false,
+      failCount: 0,
+      status: 'unbound',
+    };
+  }
+
+  const id = proxyId > 0 ? proxyId : (matched?.id > 0 ? matched.id : null);
+  const name = rawName || matched?.name || (id ? `#${id}` : '');
+
+  const parsedEnabled = parseOptionalBool(rawAccount?.proxy_enabled);
+  const enabled = parsedEnabled !== null
+    ? parsedEnabled
+    : (matched ? matched.enabled !== false : true);
+
+  const hasRawFail = rawAccount?.proxy_fail_count !== undefined
+    && rawAccount?.proxy_fail_count !== null
+    && Number.isFinite(Number(rawAccount.proxy_fail_count));
+  const failCount = hasRawFail
+    ? Math.max(0, Number(rawAccount.proxy_fail_count))
+    : Math.max(0, Number(matched?.failCount || 0));
+
+  const rawStatus = rawAccount?.proxy_status ?? matched?.status ?? '';
+  const status = classifyProxyStatus({ enabled, failCount, rawStatus, bound: true });
+
+  return {
+    id,
+    name,
+    enabled,
+    failCount,
+    status,
+  };
+}
+
+/**
+ * Summarize proxy pool health and per-proxy bound account counts.
+ * Returns { total, enabled, healthy, degraded, items } with zero secrets.
+ */
+export function summarizeProxyPool(rawProxies = [], accounts = []) {
+  const boundCounts = new Map();
+  for (const acc of accounts || []) {
+    const pid = Number(acc?.proxy?.id || 0);
+    if (pid > 0) {
+      boundCounts.set(pid, (boundCounts.get(pid) || 0) + 1);
+    }
+  }
+
+  const seenIds = new Set();
+  const items = [];
+  for (const raw of rawProxies || []) {
+    if (!raw || typeof raw !== 'object') continue;
+    const norm = normalizeProxyRecord(raw, boundCounts);
+    if (norm.id > 0) {
+      if (seenIds.has(norm.id)) continue;
+      seenIds.add(norm.id);
+    }
+    items.push(norm);
+  }
+
+  return {
+    total: items.length,
+    enabled: items.filter((p) => p.enabled).length,
+    healthy: items.filter((p) => p.enabled && p.status === 'healthy').length,
+    degraded: items.filter((p) => p.enabled && p.status === 'degraded').length,
+    items,
+  };
+}

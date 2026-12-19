@@ -177,6 +177,32 @@ export const MONITOR_CLIENT_SCRIPT = `
       return '按比例计（无绝对容量）';
     }
 
+    function formatAccountProxyBadge(acc, proxyPool) {
+      const p = acc?.proxy || null;
+      const name = String(p?.name || acc?.proxyName || '').trim();
+      const status = p?.status || (name ? 'healthy' : 'unbound');
+      const failCount = Number(p?.failCount || 0);
+      const hasPool = Number(proxyPool?.total || 0) > 0;
+
+      if (status === 'degraded') {
+        const text = name ? ('出口异常 · ' + name) : '出口异常';
+        const title = '出口代理异常' + (failCount > 0 ? ('（连续失败 ' + failCount + ' 次）') : '');
+        return '<span class="tag bad proxy-badge" title="' + esc(title) + '">' + esc(text) + '</span>';
+      }
+      if (status === 'disabled') {
+        const text = name ? ('出口停用 · ' + name) : '出口停用';
+        return '<span class="tag warn proxy-badge" title="绑定的出口代理已停用">' + esc(text) + '</span>';
+      }
+      if (name) {
+        const title = '绑定出口：' + name + (failCount > 0 ? ('（近期计错 ' + failCount + ' 次）') : '（健康）');
+        return '<span class="tag proxy-badge" title="' + esc(title) + '">出口: ' + esc(name) + '</span>';
+      }
+      if (hasPool) {
+        return '<span class="tag proxy-badge is-unbound" title="未固定绑定出口，将按代理池轮询">未绑定</span>';
+      }
+      return '';
+    }
+
     function selectAccountInSnapshot(id) {
       selectedAccountId = selectedAccountId === id ? null : id;
       if (lastState) {
@@ -202,6 +228,7 @@ export const MONITOR_CLIENT_SCRIPT = `
     function renderAccounts(data) {
       const listEl = document.getElementById('accountList');
       const allAccs = data.accounts || [];
+      const proxyPool = data.proxyPool || null;
       const quotaSource = data.prefs?.quotaSource || 'local';
       const nowMs = data.nowMs || Date.now();
       const enabledCnt = allAccs.filter((a) => a.status === 'enabled').length;
@@ -325,6 +352,8 @@ export const MONITOR_CLIENT_SCRIPT = `
           ? '<span class="delta-inline ' + (Number(b7.lastDeltaPercent) < 0 ? 'is-neg' : 'is-pos') + '" title="本轮单次变化">' + esc(delta7Txt) + '</span>'
           : '';
 
+        const proxyBadgeHtml = formatAccountProxyBadge(a, proxyPool);
+
         return '<article class="account-card ' + (isEnabled ? '' : 'is-disabled') + (isSelected ? ' is-selected' : '') + '" data-acc-card="' + a.id + '">' +
           '<div class="acc-header">' +
             '<div class="acc-identity">' +
@@ -337,6 +366,7 @@ export const MONITOR_CLIENT_SCRIPT = `
                 '<span>#' + a.id + '</span>' +
                 '<span>序号 /u/' + esc(a.authuser) + '</span>' +
                 '<span>最近验证 ' + fmtClock(a.lastOkAt) + '</span>' +
+                proxyBadgeHtml +
               '</div>' +
             '</div>' +
             '<div class="acc-controls">' +
@@ -830,6 +860,41 @@ export const MONITOR_CLIENT_SCRIPT = `
       document.getElementById('svcGw').textContent = '网关 ' + (svc.gatewayUp ? '正常' : '离线');
       document.getElementById('svcRelay').textContent = '中转 ' + (svc.relayUp ? '正常' : '离线');
       document.getElementById('svcPool').textContent = '在线池 ' + (sum.enabledAccounts ?? 0) + ' / ' + (sum.totalAccounts ?? 0);
+
+      const proxyPool = data.proxyPool || null;
+      const proxies = data.proxies || [];
+      const poolItems = proxyPool?.items || proxies;
+      const totalProxies = Number(proxyPool?.total ?? poolItems.length);
+      const enabledProxies = Number(proxyPool?.enabled ?? poolItems.filter((p) => p.enabled).length);
+      const healthyProxies = Number(proxyPool?.healthy ?? poolItems.filter((p) => p.enabled && p.failCount < 3 && p.status !== 'degraded').length);
+      const degradedProxies = Number(proxyPool?.degraded ?? poolItems.filter((p) => p.enabled && (p.failCount >= 3 || p.status === 'degraded')).length);
+
+      const svcProxyPoolEl = document.getElementById('svcProxyPool');
+      if (svcProxyPoolEl) {
+        if (totalProxies >= 2 || degradedProxies > 0 || (totalProxies === 1 && enabledProxies === 0)) {
+          svcProxyPoolEl.hidden = false;
+          if (degradedProxies > 0) {
+            svcProxyPoolEl.className = 'meta-item num is-warn';
+            svcProxyPoolEl.textContent = '出口池 ' + healthyProxies + '/' + enabledProxies + ' 健康（' + degradedProxies + ' 异常）';
+          } else if (enabledProxies === 0 && totalProxies > 0) {
+            svcProxyPoolEl.className = 'meta-item num is-warn';
+            svcProxyPoolEl.textContent = '出口池已全停用';
+          } else {
+            svcProxyPoolEl.className = 'meta-item num';
+            svcProxyPoolEl.textContent = '出口池 ' + healthyProxies + '/' + enabledProxies + ' 正常';
+          }
+          svcProxyPoolEl.title = poolItems.map((p) => {
+            const st = !p.enabled ? '停用' : ((p.status === 'degraded' || p.failCount >= 3) ? ('异常·失败' + (p.failCount || 0) + '次') : '正常');
+            return p.name + '：' + st;
+          }).join(' | ');
+        } else {
+          svcProxyPoolEl.hidden = true;
+          svcProxyPoolEl.className = 'meta-item num';
+          svcProxyPoolEl.textContent = '';
+          svcProxyPoolEl.title = '';
+        }
+      }
+
       document.getElementById('updatedAt').textContent = '更新 ' + new Date().toTimeString().slice(0, 8);
 
       // Alert banners with clear recovery actions
@@ -890,19 +955,41 @@ export const MONITOR_CLIENT_SCRIPT = `
         mkRate('每分钟（RPM）', u.rpm || 0, u.limit_rpm || 0) +
         mkRate('每小时（RPH）', u.rph || 0, u.limit_rph || 0);
 
-      // Proxy tag
-      const proxies = data.proxies || [];
+      // Proxy tag & compact multi-proxy strip
       const pTag = document.getElementById('proxyHealthTag');
-      const badProxy = proxies.find((p) => p.enabled && (p.failCount >= 3 || (p.status && p.status !== 'ok' && p.status !== 'healthy')));
+      const badProxy = poolItems.find((p) => p.enabled && (p.failCount >= 3 || (p.status && p.status !== 'ok' && p.status !== 'healthy')));
       if (!svc.gatewayUp) {
         pTag.className = 'tag bad';
         pTag.textContent = '状态未知';
-      } else if (badProxy) {
+      } else if (degradedProxies > 0 || badProxy) {
         pTag.className = 'tag warn';
-        pTag.textContent = '代理计错 ' + badProxy.failCount;
+        pTag.textContent = degradedProxies > 0
+          ? ('代理异常 ' + degradedProxies + '/' + (enabledProxies || totalProxies))
+          : ('代理计错 ' + badProxy.failCount);
+      } else if (totalProxies >= 2) {
+        pTag.className = 'tag ok';
+        pTag.textContent = '代理池 ' + healthyProxies + '/' + totalProxies + ' 健康';
       } else {
         pTag.className = 'tag ok';
         pTag.textContent = '代理健康';
+      }
+
+      const poolStripEl = document.getElementById('proxyPoolStrip');
+      if (poolStripEl) {
+        if (svc.gatewayUp && poolItems.length >= 2) {
+          poolStripEl.hidden = false;
+          poolStripEl.innerHTML = poolItems.map((p) => {
+            const isDeg = p.enabled && (p.status === 'degraded' || p.failCount >= 3);
+            const cls = !p.enabled ? '' : (isDeg ? 'warn' : 'ok');
+            const stText = !p.enabled ? '停用' : (isDeg ? ('异常·' + (p.failCount || 0) + '错') : '健康');
+            const boundHint = Number(p.boundCount || 0) > 0 ? (' · ' + p.boundCount + '号') : '';
+            const title = p.name + '：' + stText + (p.lastError ? (' · ' + p.lastError) : '');
+            return '<span class="tag num ' + cls + '" title="' + esc(title) + '">' + esc(p.name) + boundHint + ' · ' + stText + '</span>';
+          }).join('');
+        } else {
+          poolStripEl.hidden = true;
+          poolStripEl.innerHTML = '';
+        }
       }
 
       // Gateway toggle buttons

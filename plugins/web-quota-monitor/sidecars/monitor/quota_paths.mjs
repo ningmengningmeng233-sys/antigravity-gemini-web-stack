@@ -4,6 +4,7 @@
  * Zero hardcoded personal paths or secrets.
  */
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
@@ -44,9 +45,78 @@ function collectAncestorCandidates(startDir, maxDepth = 8) {
   return out;
 }
 
-export function resolveStackPaths(env = process.env) {
+function expandHomePath(rawPath, env = process.env) {
+  const val = String(rawPath || '').trim();
+  if (!val) return '';
+  if (val === '~' || val.startsWith('~/') || val.startsWith('~\\')) {
+    const home = env?.HOME || env?.USERPROFILE || os.homedir();
+    if (home) {
+      return val === '~' ? home : path.join(home, val.slice(2));
+    }
+  }
+  return val;
+}
+
+export function collectCrossPlatformRootCandidates(env = process.env, platform = process.platform) {
+  const hasEnvHome = Boolean(
+    env?.HOME
+    || env?.USERPROFILE
+    || env?.APPDATA
+    || env?.LOCALAPPDATA
+    || env?.XDG_CONFIG_HOME
+    || env?.XDG_DATA_HOME,
+  );
+  if (!hasEnvHome) return [];
+
+  const home = env?.HOME || env?.USERPROFILE || os.homedir();
+  const out = [];
+  if (home) {
+    out.push(
+      path.join(home, 'antigravity-gemini-web-stack'),
+      path.join(home, 'gemini-web2api-go'),
+    );
+  }
+  if (platform === 'win32') {
+    if (env?.LOCALAPPDATA) out.push(path.join(env.LOCALAPPDATA, 'gemini-web2api-go'));
+    if (env?.APPDATA) out.push(path.join(env.APPDATA, 'gemini-web2api-go'));
+  } else if (platform === 'darwin' && home) {
+    out.push(
+      path.join(home, 'Library', 'Application Support', 'gemini-web2api-go'),
+      path.join(home, 'Library', 'Application Support', 'antigravity-gemini-web-stack'),
+    );
+  } else {
+    const xdgData = env?.XDG_DATA_HOME || (home ? path.join(home, '.local', 'share') : '');
+    const xdgCfg = env?.XDG_CONFIG_HOME || (home ? path.join(home, '.config') : '');
+    if (xdgData) {
+      out.push(
+        path.join(xdgData, 'gemini-web2api-go'),
+        path.join(xdgData, 'antigravity-gemini-web-stack'),
+      );
+    }
+    if (xdgCfg) {
+      out.push(
+        path.join(xdgCfg, 'gemini-web2api-go'),
+        path.join(xdgCfg, 'antigravity-gemini-web-stack'),
+      );
+    }
+  }
+  return out;
+}
+
+export function resolveDefaultRateFilePath({ env = process.env, dataDir = null, platform = process.platform } = {}) {
+  let baseDir = env?.LOCALAPPDATA || dataDir || '';
+  if (!baseDir && platform === 'darwin' && env?.HOME) {
+    baseDir = path.join(env.HOME, 'Library', 'Caches');
+  } else if (!baseDir && platform !== 'win32') {
+    baseDir = env?.XDG_STATE_HOME || env?.XDG_CACHE_HOME || (env?.HOME ? path.join(env.HOME, '.cache') : '');
+  }
+  if (!baseDir) baseDir = os.tmpdir();
+  return path.join(baseDir, 'AGY-Gateway', 'quota-rate.json');
+}
+
+export function resolveStackPaths(env = process.env, platform = process.platform) {
   let root = process.cwd();
-  const explicitRoot = typeof env?.WEBQUOTA_ROOT === 'string' ? env.WEBQUOTA_ROOT.trim() : '';
+  const explicitRoot = typeof env?.WEBQUOTA_ROOT === 'string' ? expandHomePath(env.WEBQUOTA_ROOT, env) : '';
 
   if (explicitRoot) {
     root = fs.existsSync(explicitRoot) ? path.resolve(explicitRoot) : explicitRoot;
@@ -55,6 +125,7 @@ export function resolveStackPaths(env = process.env) {
     const candidates = [
       ...collectAncestorCandidates(process.cwd()),
       ...collectAncestorCandidates(__dirname),
+      ...collectCrossPlatformRootCandidates(env, platform),
     ];
     for (const cand of candidates) {
       if (seen.has(cand)) continue;
@@ -72,16 +143,17 @@ export function resolveStackPaths(env = process.env) {
   let relayPort = 8084;
   let dbPath = path.join(root, 'data', 'gemini.db');
 
-  const stackCfgPath = env?.WEBQUOTA_CONFIG || path.join(root, 'stack-config.json');
+  const stackCfgPath = env?.WEBQUOTA_CONFIG ? expandHomePath(env.WEBQUOTA_CONFIG, env) : path.join(root, 'stack-config.json');
   if (fs.existsSync(stackCfgPath)) {
     try {
       const cfg = JSON.parse(fs.readFileSync(stackCfgPath, 'utf-8'));
       if (cfg?.gateway?.host) gatewayHost = String(cfg.gateway.host);
       if (Number(cfg?.gateway?.port) > 0) gatewayPort = Number(cfg.gateway.port);
       if (cfg?.gateway?.db_path) {
-        dbPath = path.isAbsolute(cfg.gateway.db_path)
-          ? cfg.gateway.db_path
-          : path.resolve(root, cfg.gateway.db_path);
+        const rawDb = expandHomePath(cfg.gateway.db_path, env);
+        dbPath = path.isAbsolute(rawDb)
+          ? rawDb
+          : path.resolve(root, rawDb);
       }
       if (cfg?.relay?.host) relayHost = String(cfg.relay.host);
       if (Number(cfg?.relay?.port) > 0) relayPort = Number(cfg.relay.port);
@@ -97,7 +169,7 @@ export function resolveStackPaths(env = process.env) {
     relayPort = Number(env.WEBQUOTA_RELAY_PORT);
   }
   if (env?.WEBQUOTA_DB_PATH) {
-    dbPath = path.resolve(env.WEBQUOTA_DB_PATH);
+    dbPath = path.resolve(expandHomePath(env.WEBQUOTA_DB_PATH, env));
   }
 
   return {
@@ -200,6 +272,99 @@ export function readPoolAccountsFromDb(dbPath) {
     }
   }
   return byId;
+}
+
+/**
+ * Read-only query of proxies table and accounts.proxy_id bindings from gemini.db.
+ * Gracefully degrades to empty proxies/bindings when older DBs lack the proxies table
+ * or proxy_id column, and NEVER reads or exposes proxy URLs/credentials.
+ */
+export function queryLocalDbProxyState(dbPath) {
+  const empty = {
+    available: false,
+    hasProxiesTable: false,
+    proxies: [],
+    accountBindings: {},
+    error: null,
+  };
+  if (!dbPath || !fs.existsSync(dbPath)) {
+    return { ...empty, error: 'database_missing' };
+  }
+
+  let db = null;
+  try {
+    db = new DatabaseSync(dbPath, { readOnly: true });
+    const hasProxiesTable = Boolean(
+      db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='proxies'").get(),
+    );
+    const proxies = [];
+    if (hasProxiesTable) {
+      const pCols = new Set(
+        db.prepare('PRAGMA table_info(proxies)').all().map((c) => String(c.name || '').toLowerCase()),
+      );
+      const selName = pCols.has('name') ? 'name' : "'' AS name";
+      const selEnabled = pCols.has('enabled') ? 'enabled' : '1 AS enabled';
+      const selWeight = pCols.has('weight') ? 'weight' : '1 AS weight';
+      const selFail = pCols.has('fail_count') ? 'fail_count' : '0 AS fail_count';
+      const selLastUsed = pCols.has('last_used') ? 'last_used' : 'NULL AS last_used';
+      const selLastErr = pCols.has('last_error') ? 'last_error' : "'' AS last_error";
+      const rows = db.prepare(
+        `SELECT id, ${selName}, ${selEnabled}, ${selWeight}, ${selFail}, ${selLastUsed}, ${selLastErr}
+         FROM proxies ORDER BY id ASC`,
+      ).all();
+      for (const row of rows) {
+        const id = Number(row.id);
+        if (!Number.isFinite(id) || id <= 0) continue;
+        proxies.push({
+          id,
+          name: String(row.name || `#${id}`),
+          enabled: row.enabled === undefined || row.enabled === null ? true : Number(row.enabled) !== 0,
+          weight: Math.max(1, Number(row.weight || 1)),
+          failCount: Math.max(0, Number(row.fail_count || 0)),
+          lastUsed: row.last_used !== null && row.last_used !== undefined ? Number(row.last_used) : null,
+          lastError: String(row.last_error || ''),
+        });
+      }
+    }
+
+    const accountBindings = {};
+    const hasAccounts = Boolean(
+      db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='accounts'").get(),
+    );
+    if (hasAccounts) {
+      const accCols = new Set(
+        db.prepare('PRAGMA table_info(accounts)').all().map((c) => String(c.name || '').toLowerCase()),
+      );
+      if (accCols.has('proxy_id')) {
+        const rows = db.prepare('SELECT id, proxy_id FROM accounts').all();
+        for (const row of rows) {
+          const accId = Number(row.id);
+          const pid = Number(row.proxy_id || 0);
+          if (Number.isFinite(accId) && accId > 0) {
+            accountBindings[String(accId)] = Number.isFinite(pid) && pid > 0 ? pid : 0;
+          }
+        }
+      }
+    }
+
+    return {
+      available: true,
+      hasProxiesTable,
+      proxies,
+      accountBindings,
+      error: null,
+    };
+  } catch (err) {
+    return { ...empty, error: err?.message || String(err) };
+  } finally {
+    if (db) {
+      try {
+        db.close();
+      } catch {
+        // ignore
+      }
+    }
+  }
 }
 
 function formatLocalDayKey(sec) {

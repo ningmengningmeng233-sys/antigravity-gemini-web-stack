@@ -14,6 +14,7 @@ import importlib.util
 import json
 import os
 import secrets
+import signal
 import socket
 import sys
 import threading
@@ -72,9 +73,17 @@ _transport = _load_sibling_module("relay_transport", "relay_transport.py")
 _preprocess = _load_sibling_module("relay_preprocess", "relay_preprocess.py")
 _observability = _load_sibling_module("relay_observability", "relay_observability.py")
 _anthropic_handler = _load_sibling_module("relay_anthropic_handler", "relay_anthropic_handler.py")
+_fallback_mod = _load_sibling_module("relay_fallback", "relay_fallback.py")
 _stream_mod = _load_sibling_module("relay_stream", "relay_stream.py")
 
-if _transport is None or _preprocess is None or _observability is None or _anthropic_handler is None or _stream_mod is None:
+if (
+    _transport is None
+    or _preprocess is None
+    or _observability is None
+    or _anthropic_handler is None
+    or _fallback_mod is None
+    or _stream_mod is None
+):
     raise ImportError("Missing decoupled relay_* sibling modules next to local-relay.py")
 
 # Explicit re-exports for 100% backward compatibility with external tests & recheck scripts
@@ -110,6 +119,9 @@ _normalize_route_path = _observability._normalize_route_path
 _is_admin_path = _observability._is_admin_path
 _is_allowed_host_header = _observability._is_allowed_host_header
 _parse_allowed_routes = _observability._parse_allowed_routes
+match_v1beta_model_action = _observability.match_v1beta_model_action
+strip_sensitive_query_params = _observability.strip_sensitive_query_params
+match_allowed_route = _observability.match_allowed_route
 _classify_tool_choice = _observability._classify_tool_choice
 _classify_reasoning_effort = _observability._classify_reasoning_effort
 _derive_effective_tier = _observability._derive_effective_tier
@@ -410,7 +422,7 @@ class Relay(BaseHTTPRequestHandler):
             "attempt": int(attempt),
             "final": bool(final),
             "method": str(method)[:16],
-            "route": str(route)[:64],
+            "route": str(route)[:192],
             "model": features.get("model", ""),
             "stream": bool(features.get("stream", False)),
             "preprocess_ms": preprocess_ms,
@@ -453,7 +465,9 @@ class Relay(BaseHTTPRequestHandler):
         logger.emit(record)
 
     def _build_upstream_request(self, config: RelayConfig, body: bytes | None, *, override_path: str | None = None) -> urllib.request.Request:
-        target = config.upstream.rstrip("/") + (override_path if override_path is not None else self.path)
+        raw_path = override_path if override_path is not None else self.path
+        clean_path = strip_sensitive_query_params(raw_path)
+        target = config.upstream.rstrip("/") + clean_path
         request = urllib.request.Request(target, data=body, method=self.command)
         for name, value in self.headers.items():
             low = name.lower()
@@ -462,6 +476,8 @@ class Relay(BaseHTTPRequestHandler):
             request.add_header(name, value)
         if override_path is not None and not request.has_header("Content-Type"):
             request.add_header("Content-Type", "application/json")
+        if clean_path.startswith("/v1beta/"):
+            request.add_header("x-goog-api-key", config.api_key)
         request.add_header("Authorization", f"Bearer {config.api_key}")
         return request
 
@@ -633,13 +649,12 @@ class Relay(BaseHTTPRequestHandler):
         if _is_admin_path(norm_path):
             state.inc_admin_blocked()
             return (norm_path, 403, "blocked_admin")
-        allowed_methods = _parse_allowed_routes(config.allowed_routes).get(norm_path)
-        if allowed_methods is None:
+        allowed, deny_status, deny_reason = match_allowed_route(
+            self.command, self.path, norm_path, config.allowed_routes
+        )
+        if not allowed:
             state.inc_route_blocked()
-            return (norm_path, 403, "blocked_route")
-        if self.command.upper() not in allowed_methods:
-            state.inc_route_blocked()
-            return (norm_path, 405, "blocked_method")
+            return (norm_path, deny_status, deny_reason)
         return None
 
     def _forward(self) -> None:
@@ -1156,15 +1171,33 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+def _is_container_runtime(env: dict[str, str] | None = None) -> bool:
+    environ = os.environ if env is None else env
+    if str(environ.get("WEBQUOTA_ALLOW_CONTAINER_BIND", "")).strip().lower() in ("1", "true", "yes", "on"):
+        return True
+    if str(environ.get("WEBQUOTA_APP_DIR", "")).strip():
+        return True
+    return Path("/.dockerenv").is_file()
+
+
+def _resolve_listen_host(raw_host: str, default_host: str = "127.0.0.1", *, env: dict[str, str] | None = None) -> str:
+    host = (raw_host or default_host).strip() or default_host
+    low = host.lower()
+    if low in LOOPBACK_HOSTS:
+        return host
+    if low in ("0.0.0.0", "::", "[::]") and _is_container_runtime(env):
+        return "::" if low == "[::]" else host
+    return default_host
+
+
 def main(argv: list[str] | None = None) -> None:
     ns = parse_args(sys.argv[1:] if argv is None else argv)
     rc = _load_runtime_config_module()
     stack_cfg = rc.load_stack_config(root=ns.root, config_path=ns.config, probe_proxy=True) if rc is not None else None
     default_host = getattr(rc, "DEFAULT_RELAY_HOST", "127.0.0.1") if rc is not None else "127.0.0.1"
     default_port = getattr(rc, "DEFAULT_RELAY_PORT", 8084) if rc is not None else 8084
-    host = (ns.host or (stack_cfg.relay.host if stack_cfg else default_host)).strip()
-    if host.lower() not in LOOPBACK_HOSTS:
-        host = default_host
+    raw_host = (ns.host or (stack_cfg.relay.host if stack_cfg else default_host)).strip()
+    host = _resolve_listen_host(raw_host, default_host)
     port = (
         ns.port if ns.port is not None
         else (ns.positional_port if ns.positional_port is not None else (stack_cfg.relay.port if stack_cfg else default_port))
@@ -1183,12 +1216,27 @@ def main(argv: list[str] | None = None) -> None:
     server = RelayHTTPServer((host, port), handler_cls)
     if stack_cfg is not None:
         server.error_log_path = stack_cfg.root / "relay-error.log"
+
+    def _graceful_stop(_signum, _frame) -> None:
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    for sig_name in ("SIGTERM", "SIGINT"):
+        sig_obj = getattr(signal, sig_name, None)
+        if sig_obj is not None:
+            try:
+                signal.signal(sig_obj, _graceful_stop)
+            except (ValueError, OSError):
+                pass
+
     if sys.stdout is not None:
         try:
             print(f"relay listening on http://{host}:{port} -> {config.upstream}", flush=True)
         except OSError:
             pass
-    server.serve_forever()
+    try:
+        server.serve_forever()
+    finally:
+        server.server_close()
 
 
 if __name__ == "__main__":

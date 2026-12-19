@@ -449,18 +449,19 @@ func parseModelCatalog(body string) map[string][]string {
 
 func fetchModelCatalog(accountID int64) (map[string][]string, bool) {
 	var acct *CookieAccount
+	releaseAcct := func() {}
 	if accountID > 0 {
 		acct = accountByID(accountID)
 	}
 	if acct == nil {
-		for _, a := range accountList() {
-			if a.Status == "enabled" && a.Cookie != "" {
-				cp := a
-				acct = &cp
-				break
-			}
+		if picked, rel, ok := acquireCookieAccountWhere(nil, func(a *CookieAccount) bool {
+			return strings.TrimSpace(a.Cookie) != ""
+		}); ok {
+			acct = picked
+			releaseAcct = rel
 		}
 	}
+	defer releaseAcct()
 	if acct == nil || acct.Cookie == "" {
 		return nil, false
 	}

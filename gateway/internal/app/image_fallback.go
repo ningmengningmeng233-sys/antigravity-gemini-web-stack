@@ -121,10 +121,16 @@ func imageFallback(ctx context.Context, prompt string, pc promptCtx, images []pe
 			continue
 		}
 		mc.PinAccountID = failed.AccountID
+		mc.PinInFlightHeld = true
 		// 回报的是 Nano Banana 才对，strict_model 会把它当成降级
 		mc.Upstream = ""
 		logf("[image_fallback] gemini-image 上游出错，改用 %s 出图（账号 #%d）", name, failed.AccountID)
-		res, err := generateWithFiles(ctx, imageFallbackPrompt(prompt), promptCtx{Latest: imageFallbackPrompt(pc.Latest)}, mc, images, nil, nil, nil)
+		var res *StreamResult
+		func() {
+			rel := acquireAccountInFlight(failed.AccountID)
+			defer rel()
+			res, err = generateWithFiles(ctx, imageFallbackPrompt(prompt), promptCtx{Latest: imageFallbackPrompt(pc.Latest)}, mc, images, nil, nil, nil)
+		}()
 		if err != nil {
 			notes = append(notes, fmt.Sprintf("%s: %v", name, err))
 			continue

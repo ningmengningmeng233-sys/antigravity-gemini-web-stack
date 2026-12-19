@@ -49,8 +49,8 @@ ROOT = _RC.default_root()
 LOG = ROOT / "start-log.txt"
 PANEL_TITLE = "gemini-web2api"
 
-NO_WINDOW = subprocess.CREATE_NO_WINDOW
-BG_CONSOLE = subprocess.CREATE_NO_WINDOW | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+BG_CONSOLE = NO_WINDOW | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
 DETACHED_GUI = (
     getattr(subprocess, "DETACHED_PROCESS", 0)
     | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
@@ -61,7 +61,13 @@ _LOOPBACK_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 _ACTIVE_ADMIN_BASE = f"http://{_RC.DEFAULT_GATEWAY_HOST}:{_RC.DEFAULT_GATEWAY_PORT}"
 _ACTIVE_MUTEX_NAME = _RC.LEGACY_DEFAULT_MUTEX
 _ACTIVE_DB_PATH: Path | None = None
-_ACTIVE_LAB_IMAGE = "Antigravity Lab.exe"
+_ACTIVE_LAB_IMAGE = "Antigravity Lab.exe" if sys.platform == "win32" else "Antigravity Lab"
+
+
+def _bg_popen_kwargs(*, detached_gui: bool = False) -> dict[str, Any]:
+    if sys.platform == "win32":
+        return {"creationflags": DETACHED_GUI if detached_gui else BG_CONSOLE}
+    return {"start_new_session": True}
 
 
 def tcp_alive(host: str, port: int, timeout: float = 0.8) -> bool:
@@ -94,12 +100,29 @@ def wait_until(predicate, timeout_sec: float, interval_sec: float = 0.25) -> boo
 
 
 def _is_lab_running() -> bool:
+    if sys.platform == "win32":
+        try:
+            out = subprocess.run(
+                ["tasklist", "/FI", f"IMAGENAME eq {_ACTIVE_LAB_IMAGE}", "/NH"],
+                capture_output=True, text=True, timeout=10, encoding="gbk", errors="replace", creationflags=NO_WINDOW,
+            ).stdout or ""
+            return _ACTIVE_LAB_IMAGE in out
+        except (OSError, subprocess.SubprocessError):
+            return False
     try:
         out = subprocess.run(
-            ["tasklist", "/FI", f"IMAGENAME eq {_ACTIVE_LAB_IMAGE}", "/NH"],
-            capture_output=True, text=True, timeout=10, encoding="gbk", errors="replace", creationflags=NO_WINDOW,
+            ["ps", "-eo", "pid=,args="],
+            capture_output=True, text=True, timeout=10, encoding="utf-8", errors="replace",
         ).stdout or ""
-        return _ACTIVE_LAB_IMAGE in out
+        my_pid = str(os.getpid())
+        needle = _ACTIVE_LAB_IMAGE.lower()
+        for line in out.splitlines():
+            parts = line.strip().split(None, 1)
+            if len(parts) < 2 or parts[0] == my_pid:
+                continue
+            if needle in parts[1].lower():
+                return True
+        return False
     except (OSError, subprocess.SubprocessError):
         return False
 
@@ -174,23 +197,24 @@ def _count_enabled_accounts() -> int:
 def _open_admin_panel_if_needed(accounts: int, admin_url: str, note) -> None:
     if accounts > 0:
         return
-    edge = shutil.which("msedge")
-    if edge:
-        panel_open = False
-        try:
-            out = subprocess.run(
-                ["tasklist", "/FI", "IMAGENAME eq msedge.exe", "/V", "/NH"],
-                capture_output=True, text=True, timeout=10, encoding="gbk", errors="replace", creationflags=NO_WINDOW,
-            ).stdout or ""
-            panel_open = PANEL_TITLE in out
-        except (OSError, subprocess.SubprocessError):
-            pass
-        if not panel_open:
-            subprocess.Popen([edge, admin_url], creationflags=NO_WINDOW)
-            note("account panel opened (no enabled accounts)")
-    else:
-        webbrowser.open(admin_url)
-        note("account panel opened in default browser (no enabled accounts)")
+    if sys.platform == "win32":
+        edge = shutil.which("msedge")
+        if edge:
+            panel_open = False
+            try:
+                out = subprocess.run(
+                    ["tasklist", "/FI", "IMAGENAME eq msedge.exe", "/V", "/NH"],
+                    capture_output=True, text=True, timeout=10, encoding="gbk", errors="replace", creationflags=NO_WINDOW,
+                ).stdout or ""
+                panel_open = PANEL_TITLE in out
+            except (OSError, subprocess.SubprocessError):
+                pass
+            if not panel_open:
+                subprocess.Popen([edge, admin_url], creationflags=NO_WINDOW)
+                note("account panel opened (no enabled accounts)")
+            return
+    webbrowser.open(admin_url)
+    note("account panel opened in default browser (no enabled accounts)")
 
 
 def _atomic_write_text(path: Path, content: str) -> None:
@@ -264,7 +288,8 @@ def _start_stack_locked(
     _ACTIVE_ADMIN_BASE = stack_cfg.gateway.base_url
     _ACTIVE_MUTEX_NAME = stack_cfg.watchdog.mutex_name
     _ACTIVE_DB_PATH = stack_cfg.gateway.db_path
-    _ACTIVE_LAB_IMAGE = stack_cfg.lab.exe.name if stack_cfg.lab.exe else "Antigravity Lab.exe"
+    default_lab_img = "Antigravity Lab.exe" if sys.platform == "win32" else "Antigravity Lab"
+    _ACTIVE_LAB_IMAGE = stack_cfg.lab.exe.name if stack_cfg.lab.exe else default_lab_img
 
     lines: list[str] = []
 
@@ -339,7 +364,7 @@ def _start_stack_locked(
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
-                creationflags=BG_CONSOLE,
+                **_bg_popen_kwargs(),
             )
             note(f"interface starting on {stack_cfg.gateway.port}")
             iface_up = wait_until(lambda: up(gateway_models_url), timeout_sec=25.0, interval_sec=0.25)
@@ -374,7 +399,7 @@ def _start_stack_locked(
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
-                creationflags=BG_CONSOLE,
+                **_bg_popen_kwargs(),
             )
             note(f"relay starting on {stack_cfg.relay.port}")
             relay_up = wait_until(lambda: up(relay_health_url), timeout_sec=12.0, interval_sec=0.25)
@@ -398,7 +423,7 @@ def _start_stack_locked(
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
-                creationflags=BG_CONSOLE,
+                **_bg_popen_kwargs(),
             )
             note("watchdog starting")
             watchdog_state = "started"
@@ -419,7 +444,7 @@ def _start_stack_locked(
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
-            creationflags=DETACHED_GUI,
+            **_bg_popen_kwargs(detached_gui=True),
         )
         note("Lab starting")
         lab_state = "started"

@@ -189,6 +189,16 @@ export const MONITOR_STYLES = `
       gap: 4px;
     }
 
+    .meta-item.is-warn {
+      color: var(--warn);
+      font-weight: 500;
+    }
+
+    .meta-item.is-bad {
+      color: var(--bad);
+      font-weight: 500;
+    }
+
     .topbar-actions {
       display: flex;
       align-items: center;
@@ -1153,6 +1163,30 @@ export const MONITOR_STYLES = `
     .toast.show {
       opacity: 1;
       transform: translate(-50%, 0);
+    }
+
+    .proxy-badge {
+      font-size: 0.6875rem;
+      padding: 1px 6px;
+      max-width: 160px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      display: inline-block;
+      vertical-align: middle;
+    }
+
+    .proxy-badge.is-unbound {
+      background: var(--transparent);
+      box-shadow: inset 0 0 0 1px var(--rule);
+      color: var(--fg-dim);
+    }
+
+    .proxy-pool-strip {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      align-items: center;
     }
 
     @media (prefers-reduced-motion: reduce) {

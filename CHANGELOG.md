@@ -4,6 +4,35 @@
 
 ---
 
+## [v3.2.0] - 2026-12-19
+
+### 跨平台与容器化部署（Windows / macOS / Linux / Docker 四端就绪）
+- **五端静态预编译发行**：`scripts/build-gateway.sh` 与 GitHub Actions `release.yml` 统一产出 5 端零 CGO 静态单文件二进制（`windows-amd64`、`linux-amd64`、`linux-arm64`、`darwin-amd64`、`darwin-arm64`）与 `SHA256SUMS.txt`；`install.sh` / `scripts/install.ps1` 自动识别系统与架构下载并校验 SHA-256。
+- **macOS / Linux 一键脚本**：新增 `install.sh`、`start.sh`、`stop.sh`、`health.sh`（严格 LF 换行 + `set -euo pipefail`，配套 `.gitattributes` 防跨平台换行污染），全链路支持 POSIX `fcntl.flock` 单实例锁、`ps` / `SIGTERM -> SIGKILL` 进程治理与三端 Antigravity Lab 自动发现。
+- **Docker 一键部署**：新增多阶段 `Dockerfile`（`golang:1.26-alpine` → `python:3.12-slim`，非 root `10001:10001` 运行、`/data` 持久化卷、内置 `HEALTHCHECK`）、`docker-compose.yml`（默认仅绑定 `127.0.0.1`）与 `scripts/docker-entrypoint.py`（双进程逆序优雅停机，容器内支持受限 `0.0.0.0` 绑定，宿主机维持 `127.0.0.1` 锁死）。
+- **CI / Release 自动化门禁**：新增 `.github/workflows/ci.yml` 与 `.github/workflows/release.yml`，覆盖 Go / Python / Node / Shell LF / YAML / 隐私零泄露全套门禁。
+
+### 一账号一独立代理池（防连坐隔离与一键重平衡）
+- **Go 8083 网关代理隔离管理**：
+  - `PUT / PATCH / POST /admin/api/cookies` 支持显式绑定或清除 `proxy_id`（非法 `proxy_id` 返回 `400` 拦截）。
+  - `GET /admin/api/cookies` 增量返回 `proxy_id`、`proxy_name`、`proxy_enabled`、`proxy_fail_count` 摘要字段。
+  - 新增 `POST /admin/api/proxies/{id}/check`（鉴权保护 + 8 秒超时 + `reset_on_ok` 成功后自动清零失败计数，返回 `ok` 与 `latency_ms`）。
+  - 新增 `POST /admin/api/proxies/rebalance`（仅针对已启用账号，按最少绑定 → 高权重 → 低失败 → 小 ID 公平分配独立出口，停用账号零触碰）。
+- **配置层与初始化闭环**：`stack-config.json` 支持 `proxy.pool` 与 `proxy.strict_binding`（或环境变量 `WEBQUOTA_PROXY_POOL_JSON` / `PROXY_POOL_JSON`），执行 `python tools/bootstrap-stack.py sync-gateway --rebalance-proxies` 可幂等同步多节点至 8083 并自动重平衡；`health-check.py` 支持多代理节点连通探测与账号绑定汇总。
+- **侧栏「网页额度监控」代理状态可视化**：只读查询本地 `proxies` 表与 `accounts.proxy_id`（绝不读取含账密的 `url` 列，零新增 Google 远端请求，旧库优雅降级），在账号卡片与顶部/底部代理池状态条直观展示每个账号的绑定出口名称与健康状态。
+
+### 协议生态扩展（4 大协议全打通）
+- **8084 中转新增原生协议路由**：在原有 OpenAI `/v1/chat/completions`、Anthropic `/v1/messages` 与 `/mcp` 基础上，正式放行：
+  - **OpenAI Responses API**：`POST /v1/responses`（适配 Codex CLI 与新版 OpenAI SDK）。
+  - **Google GenAI 原生 API**：`GET /v1beta/models` 与 `POST /v1beta/models/{model}:{generateContent|streamGenerateContent|countTokens}`（支持 `?alt=sse` 流式传输，适配 Google GenAI SDK / Gemini CLI）。
+- **安全与隐私强化**：严格正则校验 `/v1beta/models/*` 路由，阻断 `../` 路径穿越、`%` 编码绕过与非白名单动作（如 `:delete`）；`/admin/*`、`/.well-known/*`、`GET /v1/responses` 继续严格返回 `403`；新增 `strip_sensitive_query_params` 彻底剥离 `?key=` 参数，确保可观测日志 `relay-observe.jsonl` 零密钥落盘。
+
+### 全链路并发与代码质量收敛
+- **8083 媒体与主路径全量纳入 `accountFlight`**：将 `videos.go`、`image_fallback.go`、`mcp_media.go`、`strict_model.go`、`client.go` 全部接入最少在途计数与 `PinInFlightHeld` 防双计机制，确保断连与异常下幂等 `defer` 释放槽位；完善 `/v1/responses` 与 `/v1beta` 四种鉴权与 `r.Context()` 取消传播。
+- **8084 中转模块进一步解耦**：拆分 `tools/relay_fallback.py`（728L）与 `tools/relay_stream.py`（659L），均 `<1000L` 且 100% 保持兼容导出；`tools/relay_anthropic_handler.py` 观测日志收敛为单点 `_record_observe`。
+
+---
+
 ## [v3.1.0] - 2026-12-19
 
 ### 核心架构解耦

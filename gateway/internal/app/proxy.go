@@ -1,8 +1,14 @@
 package app
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -547,4 +553,327 @@ func proxyURLByID(id int64) string {
 		}
 	}
 	return ""
+}
+
+// proxyByID 按 id 取代理快照。
+func proxyByID(id int64) (Proxy, bool) {
+	if id <= 0 {
+		return Proxy{}, false
+	}
+	proxyMu.RLock()
+	defer proxyMu.RUnlock()
+	for _, p := range proxyCache {
+		if p.ID == id {
+			return p, true
+		}
+	}
+	return Proxy{}, false
+}
+
+// proxySummaryByID 原子读取账号绑定代理的只读摘要字段（找不到或未绑定时返回 "", false, 0）。
+func proxySummaryByID(id int64) (name string, enabled bool, failCount int) {
+	p, ok := proxyByID(id)
+	if !ok {
+		return "", false, 0
+	}
+	return p.Name, p.Enabled, p.FailCount
+}
+
+// ─── 代理连通性轻量探测与一键均匀分配（v3.2.0） ─────────────────────────────────
+
+// ProxyCheckSnapshot 记录管理端最近一次手动连通探测的内存快照（不干扰业务 fail_count 熔断语义）。
+type ProxyCheckSnapshot struct {
+	CheckedAt  int64  `json:"checked_at"`
+	OK         bool   `json:"ok"`
+	LatencyMs  int64  `json:"latency_ms"`
+	StatusCode int    `json:"status_code"`
+	Error      string `json:"error"`
+}
+
+// ProxyCheckResult 是 POST /admin/api/proxies/{id}/check 的响应结构。
+type ProxyCheckResult struct {
+	ProxyID      int64  `json:"proxy_id"`
+	ProxyName    string `json:"proxy_name"`
+	OK           bool   `json:"ok"`
+	LatencyMs    int64  `json:"latency_ms"`
+	StatusCode   int    `json:"status_code"`
+	Error        string `json:"error"`
+	FailCount    int    `json:"fail_count"`
+	ResetApplied bool   `json:"reset_applied,omitempty"`
+	Suggestion   string `json:"suggestion,omitempty"`
+}
+
+var (
+	proxyHealthMu    sync.RWMutex
+	proxyHealthSnap  = map[int64]ProxyCheckSnapshot{}
+	proxyCheckTarget = "https://www.google.com/generate_204"
+	// proxyCheckTimeout 是代理连通探测的默认超时（8 秒），测试可临时覆盖。
+	proxyCheckTimeout = 8 * time.Second
+	// proxyProbeFunc 发起轻量连通探测，支持单元测试注入替换。
+	proxyProbeFunc = defaultProxyProbe
+)
+
+func proxyCheckSnapshotByID(id int64) (ProxyCheckSnapshot, bool) {
+	proxyHealthMu.RLock()
+	defer proxyHealthMu.RUnlock()
+	s, ok := proxyHealthSnap[id]
+	return s, ok
+}
+
+func defaultProxyProbe(ctx context.Context, proxyURL string) (int, error) {
+	u, err := url.Parse(strings.TrimSpace(proxyURL))
+	if err != nil {
+		return 0, fmt.Errorf("invalid proxy url: %w", err)
+	}
+	tr := &http.Transport{
+		Proxy:               http.ProxyURL(u),
+		TLSHandshakeTimeout: 5 * time.Second,
+		DisableKeepAlives:   true,
+		ForceAttemptHTTP2:   false,
+	}
+	defer tr.CloseIdleConnections()
+	client := &http.Client{
+		Transport: tr,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, proxyCheckTarget, nil)
+	if err != nil {
+		return 0, err
+	}
+	applyChromeHeaders(req)
+	resp, err := client.Do(req)
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		return resp.StatusCode, nil
+	}
+	if loc := resp.Header.Get("Location"); loc != "" {
+		return resp.StatusCode, fmt.Errorf("upstream HTTP %d -> %s", resp.StatusCode, truncate(loc, 160))
+	}
+	return resp.StatusCode, fmt.Errorf("upstream HTTP %d", resp.StatusCode)
+}
+
+// checkProxyConnectivity 对指定代理执行轻量连通探测，返回结果与 HTTP 状态码（200 / 400 / 404）。
+func checkProxyConnectivity(ctx context.Context, id int64, resetOnOK bool) (ProxyCheckResult, int) {
+	if id <= 0 {
+		return ProxyCheckResult{Error: "invalid proxy id"}, http.StatusBadRequest
+	}
+	p, exists := proxyByID(id)
+	if !exists {
+		return ProxyCheckResult{Error: "proxy not found"}, http.StatusNotFound
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	timeout := proxyCheckTimeout
+	if timeout <= 0 {
+		timeout = 8 * time.Second
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	t0 := time.Now()
+	code, err := proxyProbeFunc(probeCtx, p.URL)
+	latency := time.Since(t0).Milliseconds()
+	if latency < 0 {
+		latency = 0
+	}
+	ok := err == nil && code >= 200 && code < 300
+	errStr := ""
+	if err != nil {
+		errStr = err.Error()
+	} else if !ok {
+		errStr = fmt.Sprintf("unexpected HTTP status %d", code)
+	}
+
+	proxyHealthMu.Lock()
+	proxyHealthSnap[id] = ProxyCheckSnapshot{
+		CheckedAt:  time.Now().Unix(),
+		OK:         ok,
+		LatencyMs:  latency,
+		StatusCode: code,
+		Error:      errStr,
+	}
+	proxyHealthMu.Unlock()
+
+	curFail := p.FailCount
+	if cur, okNow := proxyByID(id); okNow {
+		curFail = cur.FailCount
+	}
+	res := ProxyCheckResult{
+		ProxyID:    p.ID,
+		ProxyName:  p.Name,
+		OK:         ok,
+		LatencyMs:  latency,
+		StatusCode: code,
+		Error:      errStr,
+		FailCount:  curFail,
+	}
+	if ok && curFail > 0 {
+		if resetOnOK {
+			if rerr := proxyResetFailures(id); rerr == nil {
+				res.FailCount = 0
+				res.ResetApplied = true
+			}
+		} else {
+			res.Suggestion = "proxy is reachable; pass reset_on_ok=true or POST /admin/api/proxies/{id}/reset to clear historical fail_count"
+		}
+	}
+	return res, http.StatusOK
+}
+
+// ProxyRebalanceItem 描述单个启用账号在 rebalance 后的出口绑定结果。
+type ProxyRebalanceItem struct {
+	AccountID  int64  `json:"account_id"`
+	Label      string `json:"label"`
+	OldProxyID int64  `json:"old_proxy_id"`
+	NewProxyID int64  `json:"new_proxy_id"`
+	ProxyName  string `json:"proxy_name"`
+	Changed    bool   `json:"changed"`
+}
+
+// ProxyRebalanceResult 是 POST /admin/api/proxies/rebalance 的响应结构。
+type ProxyRebalanceResult struct {
+	OK              bool                 `json:"ok"`
+	Force           bool                 `json:"force"`
+	Assigned        int                  `json:"assigned"`
+	Unchanged       int                  `json:"unchanged"`
+	EnabledAccounts int                  `json:"enabled_accounts"`
+	EnabledProxies  int                  `json:"enabled_proxies"`
+	ProxyCounts     map[int64]int        `json:"proxy_counts"`
+	Assignments     []ProxyRebalanceItem `json:"assignments"`
+}
+
+func effectiveProxyWeight(w int) int {
+	if w <= 0 {
+		return 1
+	}
+	return w
+}
+
+// rebalanceAccountProxies 为启用中的账号按「每个已启用代理当前绑定启用账号数最少 → 权重更高 → 失败计数更少 → ID 更小」
+// 均匀分配专属 proxy_id，实现一键“一账号一独立出口”。
+//   - force=false：保留已绑定有效启用代理的启用账号，仅分配未绑定（proxy_id=0）或原代理已停用/已删除的启用账号；
+//   - force=true：对全部启用账号重新洗牌均匀分配；
+//   - 绝不修改 disabled 停用账号的状态或绑定。
+func rebalanceAccountProxies(force bool) ProxyRebalanceResult {
+	allProxies := listProxies()
+	enabledProxies := make([]Proxy, 0, len(allProxies))
+	enabledByID := make(map[int64]Proxy, len(allProxies))
+	for _, p := range allProxies {
+		if p.Enabled {
+			enabledProxies = append(enabledProxies, p)
+			enabledByID[p.ID] = p
+		}
+	}
+
+	pickMu.Lock()
+	defer pickMu.Unlock()
+
+	accts := accountList()
+	var enabledAccts []CookieAccount
+	for _, a := range accts {
+		if a.Status == "enabled" {
+			enabledAccts = append(enabledAccts, a)
+		}
+	}
+
+	counts := make(map[int64]int, len(enabledProxies))
+	for _, p := range enabledProxies {
+		counts[p.ID] = 0
+	}
+
+	out := ProxyRebalanceResult{
+		OK:              true,
+		Force:           force,
+		EnabledAccounts: len(enabledAccts),
+		EnabledProxies:  len(enabledProxies),
+		ProxyCounts:     counts,
+		Assignments:     make([]ProxyRebalanceItem, 0, len(enabledAccts)),
+	}
+	if len(enabledProxies) == 0 || len(enabledAccts) == 0 {
+		out.Unchanged = len(enabledAccts)
+		return out
+	}
+
+	var targets []CookieAccount
+	if force {
+		targets = enabledAccts
+	} else {
+		for _, a := range enabledAccts {
+			if p, ok := enabledByID[a.ProxyID]; ok {
+				counts[p.ID]++
+				out.Unchanged++
+				out.Assignments = append(out.Assignments, ProxyRebalanceItem{
+					AccountID:  a.ID,
+					Label:      a.Label,
+					OldProxyID: a.ProxyID,
+					NewProxyID: a.ProxyID,
+					ProxyName:  p.Name,
+					Changed:    false,
+				})
+			} else {
+				targets = append(targets, a)
+			}
+		}
+	}
+
+	pickBestProxy := func() Proxy {
+		best := enabledProxies[0]
+		for _, cand := range enabledProxies[1:] {
+			bc, cc := counts[best.ID], counts[cand.ID]
+			if cc != bc {
+				if cc < bc {
+					best = cand
+				}
+				continue
+			}
+			bw, cw := effectiveProxyWeight(best.Weight), effectiveProxyWeight(cand.Weight)
+			if cw != bw {
+				if cw > bw {
+					best = cand
+				}
+				continue
+			}
+			if cand.FailCount != best.FailCount {
+				if cand.FailCount < best.FailCount {
+					best = cand
+				}
+				continue
+			}
+			if cand.ID < best.ID {
+				best = cand
+			}
+		}
+		return best
+	}
+
+	for _, a := range targets {
+		chosen := pickBestProxy()
+		counts[chosen.ID]++
+		changed := a.ProxyID != chosen.ID
+		if changed {
+			bindAccountProxy(a.ID, chosen.ID)
+			out.Assigned++
+		} else {
+			out.Unchanged++
+		}
+		out.Assignments = append(out.Assignments, ProxyRebalanceItem{
+			AccountID:  a.ID,
+			Label:      a.Label,
+			OldProxyID: a.ProxyID,
+			NewProxyID: chosen.ID,
+			ProxyName:  chosen.Name,
+			Changed:    changed,
+		})
+	}
+	sort.Slice(out.Assignments, func(i, j int) bool {
+		return out.Assignments[i].AccountID < out.Assignments[j].AccountID
+	})
+	return out
 }

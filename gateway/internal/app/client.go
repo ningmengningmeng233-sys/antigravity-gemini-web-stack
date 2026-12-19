@@ -241,6 +241,14 @@ func loadCookie() (cookie, sapisid string) {
 	return "", ""
 }
 
+// acquireCookie 按 least-in-flight 原子挑号并持有该账号的 inFlight 租约，调用方必须 defer 调用 release。
+func acquireCookie() (cookie, sapisid string, release func()) {
+	if a, rel, ok := acquireCookieAccountExcept(nil); ok {
+		return a.Cookie, extractSAPISID(a.Cookie), rel
+	}
+	return "", "", func() {}
+}
+
 func makeSAPISIDHash(sapisid string) string {
 	ts := time.Now().Unix()
 	h := sha1.Sum([]byte(fmt.Sprintf("%d %s https://gemini.google.com", ts, sapisid)))

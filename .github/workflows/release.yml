@@ -1,0 +1,201 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v3.2.0)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  gate:
+    name: Release Gate (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+
+    steps:
+      - name: Prevent CRLF conversion on Windows checkout
+        if: runner.os == 'Windows'
+        run: git config --global core.autocrlf false
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: gateway/go.mod
+          cache-dependency-path: gateway/go.sum
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Go vet & unit tests
+        working-directory: gateway
+        run: |
+          go vet ./...
+          go test -count=1 ./...
+
+      - name: Install Python test dependencies
+        run: python -m pip install --quiet pytest pyyaml
+
+      - name: Python pytest & adversarial rechecks
+        working-directory: tools
+        run: |
+          python -m pytest -q
+          python recheck_v2_local.py
+          python recheck_v21_supp_local.py
+
+      - name: Node monitor & sync-extension tests
+        shell: bash
+        run: |
+          (cd plugins/web-quota-monitor/sidecars/monitor && node --test test_*.mjs)
+          (cd sync-extension && node --test test_sync_extension.mjs && for f in *.js; do node --check "$f"; done)
+
+      - name: Shell LF & syntax, Python compile & privacy gate
+        shell: bash
+        run: |
+          python -c "import sys, textwrap; exec(textwrap.dedent(sys.stdin.read()))" <<'PY'
+            import importlib.util
+            import pathlib
+            import subprocess
+            import sys
+            import yaml
+
+            root = pathlib.Path(".").resolve()
+            for fp in (
+                root / "install.sh",
+                root / "start.sh",
+                root / "stop.sh",
+                root / "health.sh",
+                root / "scripts" / "build-gateway.sh",
+            ):
+                assert b"\r\n" not in fp.read_bytes(), f"CRLF detected in {fp}"
+                subprocess.run(["bash", "-n", str(fp)], check=True)
+
+            for py_fp in (root / "scripts" / "docker-entrypoint.py", root / "tools" / "bootstrap-stack.py"):
+                subprocess.run([sys.executable, "-m", "py_compile", str(py_fp)], check=True)
+
+            for yml_fp in (
+                root / ".github" / "workflows" / "ci.yml",
+                root / ".github" / "workflows" / "release.yml",
+                root / "docker-compose.yml",
+            ):
+                yaml.safe_load(yml_fp.read_text(encoding="utf-8"))
+
+            spec = importlib.util.spec_from_file_location("sync_from_prod", root / "scripts" / "sync-from-prod.py")
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+
+            files_map = {}
+            skip_dirs = {".git", "__pycache__", ".pytest_cache", "node_modules", "dist", "data", "backups"}
+            for p in root.rglob("*"):
+                if not p.is_file():
+                    continue
+                rel = p.relative_to(root)
+                if any(part in skip_dirs for part in rel.parts) or rel.as_posix() == "scripts/sync-from-prod.py":
+                    continue
+                files_map[rel.as_posix()] = p.read_bytes()
+
+            findings = mod.scan_privacy(files_map)
+            if findings:
+                for f in findings[:20]:
+                    print(f"PRIVACY FAIL: [{f['rule']}] {f['file']}:{f['line']} -> {f['snippet']}", file=sys.stderr)
+                raise SystemExit(1)
+          PY
+
+  release:
+    name: Build 5-Platform Binaries & Publish Release
+    needs: gate
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Prevent CRLF conversion on Windows checkout
+        if: runner.os == 'Windows'
+        run: git config --global core.autocrlf false
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: gateway/go.mod
+          cache-dependency-path: gateway/go.sum
+
+      - name: Cross-compile 5 platforms & generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          bash scripts/build-gateway.sh --all --out-dir dist
+          (cd dist && sha256sum -c SHA256SUMS.txt)
+          ls -lh dist
+
+      - name: Extract CHANGELOG section for release notes
+        env:
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        shell: bash
+        run: |
+          python -c "import sys, textwrap; exec(textwrap.dedent(sys.stdin.read()))" <<'PY'
+            import os
+            import pathlib
+            import re
+
+            tag = (os.environ.get("INPUT_TAG") or os.environ.get("REF_NAME") or "").strip()
+            if not tag:
+                raise SystemExit("Unable to determine release tag")
+
+            with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as gh_env:
+                gh_env.write(f"RELEASE_TAG={tag}\n")
+
+            bare = tag.lstrip("v")
+            changelog_path = pathlib.Path("CHANGELOG.md")
+            section = ""
+            if changelog_path.is_file():
+                lines = changelog_path.read_text(encoding="utf-8").splitlines()
+                header_rx = re.compile(rf"^##\s+\[?(?:v?{re.escape(bare)})\]?(?:\s|$|-)", re.IGNORECASE)
+                collecting = False
+                buf = []
+                for line in lines:
+                    if not collecting:
+                        if header_rx.match(line.strip()):
+                            collecting = True
+                            buf.append(line)
+                    else:
+                        if line.strip().startswith("## ") or line.strip() == "---":
+                            break
+                        buf.append(line)
+                section = "\n".join(buf).strip()
+
+            if not section:
+                section = f"## [{tag}]\n\nAntigravity x Gemini Web Stack {tag} 5-platform prebuilt binaries & SHA256SUMS.txt."
+
+            pathlib.Path("release_notes.md").write_text(section + "\n", encoding="utf-8")
+            print(f"Prepared release_notes.md for {tag} ({len(section)} chars)")
+          PY
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          name: ${{ env.RELEASE_TAG }}
+          body_path: release_notes.md
+          files: dist/*
+          generate_release_notes: false

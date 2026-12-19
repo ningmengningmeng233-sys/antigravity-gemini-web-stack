@@ -12,6 +12,7 @@ Resolution priority:
 from __future__ import annotations
 
 import ctypes
+import hashlib
 import importlib.util
 import json
 import os
@@ -19,11 +20,18 @@ import secrets
 import shutil
 import socket
 import sys
+import tempfile
 import threading
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlunparse
+
+try:
+    import fcntl  # type: ignore[import-not-found]
+except ImportError:
+    fcntl = None  # type: ignore[assignment]
 
 DEFAULT_GATEWAY_HOST = "127.0.0.1"
 DEFAULT_GATEWAY_PORT = 8083
@@ -49,6 +57,9 @@ DEFAULT_RELAY_ALLOWED_ROUTES = (
     "GET /v1/models",
     "POST /v1/chat/completions",
     "POST /v1/messages",
+    "POST /v1/responses",
+    "GET /v1beta/models",
+    "POST /v1beta/models/{model}:{action}",
     "POST /mcp",
 )
 DEFAULT_OBSERVE_LOG_MAX_BYTES = 10 * 1024 * 1024
@@ -119,6 +130,95 @@ def tcp_probe(host: str, port: int, timeout: float = 0.25) -> bool:
         return False
 
 
+def default_gateway_exe_name(platform: str | None = None) -> str:
+    plat = platform or sys.platform
+    return "gemini-web2api-go.exe" if plat == "win32" else "gemini-web2api-go"
+
+
+def resolve_gateway_exe(
+    root: Path,
+    configured: str | None = None,
+    *,
+    platform: str | None = None,
+) -> Path:
+    """Resolve gateway binary path with automatic `.exe` -> extensionless fallback on POSIX."""
+    plat = platform or sys.platform
+    spec = (configured or "").strip() or default_gateway_exe_name(plat)
+    resolved = expand_path(spec, root)
+    if plat != "win32" and resolved.name.lower().endswith(".exe") and not resolved.is_file():
+        alt = resolved.with_name(resolved.name[:-4])
+        if alt.is_file() or resolved.name.lower() == "gemini-web2api-go.exe":
+            return alt
+    return resolved
+
+
+def redact_proxy_url(url: str) -> str:
+    """Hide embedded credentials in proxy URLs before public serialization or logging."""
+    cleaned = (url or "").strip()
+    if not cleaned:
+        return ""
+    if "://" not in cleaned:
+        return cleaned
+    parsed = urlparse(cleaned)
+    if parsed.username is None and parsed.password is None:
+        return cleaned
+    host = parsed.hostname or ""
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    netloc = f"{host}:{parsed.port}" if parsed.port is not None else host
+    return urlunparse((parsed.scheme, netloc, parsed.path, parsed.params, parsed.query, parsed.fragment))
+
+
+@dataclass(frozen=True)
+class ProxyPoolEntry:
+    name: str
+    url: str
+    weight: int = 1
+    enabled: bool = True
+
+    @property
+    def host(self) -> str:
+        return parse_proxy_url(self.url)[0]
+
+    @property
+    def port(self) -> int:
+        return parse_proxy_url(self.url)[1]
+
+
+def parse_proxy_pool(raw_pool: Any) -> tuple[ProxyPoolEntry, ...]:
+    """Parse proxy pool entries from JSON string or list of dicts/URLs safely."""
+    data = raw_pool
+    if isinstance(data, str):
+        text = data.strip()
+        if not text:
+            return ()
+        try:
+            data = json.loads(text)
+        except ValueError:
+            return ()
+    if not isinstance(data, (list, tuple)):
+        return ()
+
+    entries: list[ProxyPoolEntry] = []
+    for idx, item in enumerate(data):
+        if isinstance(item, str):
+            raw_url = item.strip()
+            if not raw_url:
+                continue
+            url = raw_url if "://" in raw_url else f"http://{raw_url}"
+            entries.append(ProxyPoolEntry(name=f"proxy-{idx + 1}", url=url, weight=1, enabled=True))
+        elif isinstance(item, dict):
+            raw_url = str(item.get("url") or "").strip()
+            if not raw_url:
+                continue
+            url = raw_url if "://" in raw_url else f"http://{raw_url}"
+            name = str(item.get("name") or f"proxy-{idx + 1}").strip() or f"proxy-{idx + 1}"
+            weight = max(1, _parse_int(item.get("weight"), 1))
+            enabled = _parse_bool(item.get("enabled"), True)
+            entries.append(ProxyPoolEntry(name=name, url=url, weight=weight, enabled=enabled))
+    return tuple(entries)
+
+
 def parse_proxy_url(url: str) -> tuple[str, int]:
     cleaned = url.strip()
     if not cleaned:
@@ -174,11 +274,22 @@ def resolve_python_executables(
     root: Path,
     configured_exe: str = "auto",
     configured_windowless: str = "auto",
+    *,
+    platform: str | None = None,
 ) -> tuple[Path, Path]:
     """Return `(console_python, windowless_python)` with zero hardcoded user paths."""
+    plat = platform or sys.platform
     bundled_dir = root / "runtime" / "python"
-    bundled_py = bundled_dir / "python.exe"
-    bundled_pyw = bundled_dir / "pythonw.exe"
+    if plat == "win32":
+        bundled_py = bundled_dir / "python.exe"
+        bundled_pyw = bundled_dir / "pythonw.exe"
+    else:
+        bundled_py = (
+            bundled_dir / "bin" / "python3"
+            if (bundled_dir / "bin" / "python3").is_file()
+            else bundled_dir / "python3"
+        )
+        bundled_pyw = bundled_py
 
     # 1. Resolve console python
     if configured_exe and configured_exe.strip().lower() != "auto":
@@ -187,17 +298,19 @@ def resolve_python_executables(
         py_exe = bundled_py.resolve()
     else:
         curr = Path(sys.executable).resolve()
-        if curr.name.lower() == "pythonw.exe" and (curr.parent / "python.exe").is_file():
+        if plat == "win32" and curr.name.lower() == "pythonw.exe" and (curr.parent / "python.exe").is_file():
             py_exe = (curr.parent / "python.exe").resolve()
         elif curr.is_file():
             py_exe = curr
         else:
-            found = shutil.which("python") or shutil.which("python3")
+            found = shutil.which("python3") or shutil.which("python")
             py_exe = Path(found).resolve() if found else curr
 
-    # 2. Resolve windowless python (pythonw.exe on Windows)
+    # 2. Resolve windowless python (pythonw.exe on Windows, console python on POSIX)
     if configured_windowless and configured_windowless.strip().lower() != "auto":
         pyw_exe = expand_path(configured_windowless, root)
+    elif plat != "win32":
+        pyw_exe = py_exe
     elif bundled_pyw.is_file():
         pyw_exe = bundled_pyw.resolve()
     elif bundled_py.is_file():
@@ -213,7 +326,7 @@ def resolve_python_executables(
     return py_exe, pyw_exe
 
 
-def discover_lab_exe(root: Path, configured: str = "auto") -> Path | None:
+def discover_lab_exe(root: Path, configured: str = "auto", *, platform: str | None = None) -> Path | None:
     spec = (configured or "auto").strip()
     if spec.lower() in ("none", "disabled", "off", ""):
         return None
@@ -221,22 +334,52 @@ def discover_lab_exe(root: Path, configured: str = "auto") -> Path | None:
         p = expand_path(spec, root)
         return p if p.is_file() else p
 
-    candidates = (
-        root / "app" / "Antigravity Lab" / "Antigravity Lab.exe",
-        root / "Antigravity Lab" / "Antigravity Lab.exe",
-        root.parent / "agy-lab" / "app" / "Antigravity Lab" / "Antigravity Lab.exe",
-    )
+    plat = platform or sys.platform
+    if plat == "darwin":
+        candidates = (
+            root / "app" / "Antigravity Lab.app" / "Contents" / "MacOS" / "Antigravity Lab",
+            Path("/Applications/Antigravity Lab.app/Contents/MacOS/Antigravity Lab"),
+            Path.home() / "Applications" / "Antigravity Lab.app" / "Contents" / "MacOS" / "Antigravity Lab",
+        )
+    elif plat != "win32":
+        which_lab = shutil.which("antigravity-lab")
+        candidates = (
+            root / "app" / "Antigravity Lab" / "antigravity-lab",
+            root / "Antigravity Lab" / "antigravity-lab",
+            Path.home() / ".local" / "bin" / "antigravity-lab",
+            *(tuple([Path(which_lab)]) if which_lab else ()),
+        )
+    else:
+        candidates = (
+            root / "app" / "Antigravity Lab" / "Antigravity Lab.exe",
+            root / "Antigravity Lab" / "Antigravity Lab.exe",
+            root.parent / "agy-lab" / "app" / "Antigravity Lab" / "Antigravity Lab.exe",
+        )
     for cand in candidates:
         if cand.is_file():
             return cand.resolve()
     return None
 
 
-def resolve_lab_appdata(root: Path, configured: str = "auto") -> Path:
+def resolve_lab_appdata(
+    root: Path,
+    configured: str = "auto",
+    *,
+    platform: str | None = None,
+    env: dict[str, str] | None = None,
+) -> Path:
     spec = (configured or "auto").strip()
     if spec.lower() != "auto" and spec:
         return expand_path(spec, root)
-    appdata = os.environ.get("APPDATA", "").strip()
+    plat = platform or sys.platform
+    environ = os.environ if env is None else env
+    if plat == "darwin":
+        return (Path.home() / "Library" / "Application Support" / "AGY Lab").resolve()
+    if plat != "win32":
+        xdg = environ.get("XDG_CONFIG_HOME", "").strip()
+        base = Path(os.path.expanduser(xdg)) if xdg else (Path.home() / ".config")
+        return (base / "AGY Lab").resolve()
+    appdata = environ.get("APPDATA", "").strip()
     if appdata:
         return (Path(appdata) / "AGY Lab").resolve()
     return (Path.home() / "AppData" / "Roaming" / "AGY Lab").resolve()
@@ -271,9 +414,103 @@ def _kernel32():
     return k32
 
 
+class _PosixMutexHandle:
+    """File-descriptor backed advisory lock handle for POSIX (`fcntl.flock`)."""
+
+    def __init__(self, fd: int, path: Path, name: str) -> None:
+        self.fd = fd
+        self.path = path
+        self.name = name
+
+
+def _posix_lock_path(mutex_name: str) -> Path:
+    safe = "".join(ch if (ch.isalnum() or ch in "._-") else "_" for ch in mutex_name)[:48] or "mutex"
+    digest = hashlib.sha256(mutex_name.encode("utf-8")).hexdigest()[:12]
+    lock_dir = Path(tempfile.gettempdir()) / "webquota-locks"
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    return lock_dir / f"{safe}_{digest}.lock"
+
+
+def _posix_try_flock(mutex_name: str) -> _PosixMutexHandle | None:
+    if fcntl is None or not mutex_name:
+        return None
+    lock_path = _posix_lock_path(mutex_name)
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        return None
+    try:
+        os.ftruncate(fd, 0)
+        os.write(fd, f"{os.getpid()}\n".encode("ascii"))
+    except OSError:
+        pass
+    return _PosixMutexHandle(fd=fd, path=lock_path, name=mutex_name)
+
+
+def _posix_release_flock(handle: Any) -> None:
+    if not isinstance(handle, _PosixMutexHandle) or handle.fd < 0:
+        return
+    fd = handle.fd
+    handle.fd = -1
+    if fcntl is not None:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+
+
+def acquire_single_instance_mutex(mutex_name: str):
+    """Non-blocking cross-platform single-instance mutex (`CreateMutexW` on Windows, `fcntl.flock` on POSIX)."""
+    if not mutex_name:
+        return object()
+    if sys.platform != "win32":
+        return _posix_try_flock(mutex_name)
+    kernel32 = _kernel32()
+    ctypes.set_last_error(0)
+    handle = kernel32.CreateMutexW(None, False, mutex_name)
+    if not handle:
+        return None
+    err = ctypes.get_last_error()
+    if err == 183:  # ERROR_ALREADY_EXISTS
+        kernel32.CloseHandle(handle)
+        return None
+    return handle
+
+
+def release_mutex(handle) -> None:
+    """Release a handle returned by `acquire_single_instance_mutex`."""
+    if not handle:
+        return
+    if sys.platform != "win32":
+        _posix_release_flock(handle)
+        return
+    try:
+        kernel32 = _kernel32()
+        kernel32.CloseHandle(handle)
+    except Exception:
+        pass
+
+
 def is_mutex_held(mutex_name: str) -> bool:
-    """Non-blocking sub-millisecond check whether a Windows Named Mutex is already held."""
-    if sys.platform != "win32" or not mutex_name:
+    """Non-blocking sub-millisecond check whether a single-instance mutex is already held."""
+    if not mutex_name:
+        return False
+    if sys.platform != "win32":
+        if fcntl is None:
+            return False
+        probe = _posix_try_flock(mutex_name)
+        if probe is None:
+            return True
+        _posix_release_flock(probe)
         return False
     kernel32 = _kernel32()
     ctypes.set_last_error(0)
@@ -286,9 +523,20 @@ def is_mutex_held(mutex_name: str) -> bool:
 
 
 def acquire_lock_mutex(mutex_name: str, wait_ms: int = 35000):
-    """Acquire ownership of a cross-process Windows Named Mutex, waiting up to wait_ms."""
-    if sys.platform != "win32" or not mutex_name:
+    """Acquire ownership of a cross-process mutex, waiting up to wait_ms."""
+    if not mutex_name:
         return object()
+    if sys.platform != "win32":
+        if fcntl is None:
+            return object()
+        deadline = time.monotonic() + (max(0, int(wait_ms)) / 1000.0)
+        while True:
+            handle = _posix_try_flock(mutex_name)
+            if handle is not None:
+                return handle
+            if time.monotonic() >= deadline:
+                return None
+            time.sleep(0.05)
     kernel32 = _kernel32()
     ctypes.set_last_error(0)
     handle = kernel32.CreateMutexW(None, False, mutex_name)
@@ -302,8 +550,11 @@ def acquire_lock_mutex(mutex_name: str, wait_ms: int = 35000):
 
 
 def release_lock_mutex(handle) -> None:
-    """Release ownership and close a Windows Named Mutex obtained via acquire_lock_mutex."""
-    if sys.platform != "win32" or not handle:
+    """Release ownership and close a mutex obtained via acquire_lock_mutex."""
+    if not handle:
+        return
+    if sys.platform != "win32":
+        _posix_release_flock(handle)
         return
     try:
         kernel32 = _kernel32()
@@ -507,7 +758,7 @@ def resolve_relay_policy(
 class GatewaySettings:
     host: str = DEFAULT_GATEWAY_HOST
     port: int = DEFAULT_GATEWAY_PORT
-    exe: Path = field(default_factory=lambda: default_root() / "gemini-web2api-go.exe")
+    exe: Path = field(default_factory=lambda: default_root() / default_gateway_exe_name())
     db_path: Path = field(default_factory=lambda: default_root() / "data" / "gemini.db")
     config_file: Path | None = None
     extra_args: tuple[str, ...] = ()
@@ -561,6 +812,8 @@ class ProxySettings:
     url: str = DEFAULT_PROXY_FALLBACK
     host: str = "127.0.0.1"
     port: int = 7897
+    pool: tuple[ProxyPoolEntry, ...] = ()
+    strict_binding: bool = False
 
 
 @dataclass
@@ -586,7 +839,7 @@ class WatchdogSettings:
 class LabSettings:
     enabled: bool = True
     exe: Path | None = None
-    appdata_dir: Path = field(default_factory=lambda: Path.home() / "AppData" / "Roaming" / "AGY Lab")
+    appdata_dir: Path = field(default_factory=lambda: resolve_lab_appdata(default_root()))
     orig_gemini_dir: Path = field(default_factory=lambda: Path.home() / ".gemini")
     extra_args: tuple[str, ...] = ("--remote-debugging-port=0",)
     open_admin_panel_when_no_accounts: bool = True
@@ -649,9 +902,21 @@ class StackConfig:
             },
             "proxy": {
                 "enabled": self.proxy.enabled,
-                "url": self.proxy.url,
+                "url": redact_proxy_url(self.proxy.url),
                 "host": self.proxy.host,
                 "port": self.proxy.port,
+                "strict_binding": self.proxy.strict_binding,
+                "pool": [
+                    {
+                        "name": entry.name,
+                        "url": redact_proxy_url(entry.url),
+                        "host": entry.host,
+                        "port": entry.port,
+                        "weight": entry.weight,
+                        "enabled": entry.enabled,
+                    }
+                    for entry in self.proxy.pool
+                ],
             },
             "python": {
                 "executable": str(self.python.executable),
@@ -765,7 +1030,7 @@ def load_stack_config(
     # Gateway
     gw_host = (environ.get("WEBQUOTA_GATEWAY_HOST") or gw_raw.get("host") or DEFAULT_GATEWAY_HOST).strip()
     gw_port = _parse_int(environ.get("WEBQUOTA_GATEWAY_PORT") or gw_raw.get("port"), DEFAULT_GATEWAY_PORT)
-    gw_exe_spec = environ.get("WEBQUOTA_GATEWAY_EXE") or gw_raw.get("exe") or "gemini-web2api-go.exe"
+    gw_exe_spec = environ.get("WEBQUOTA_GATEWAY_EXE") or gw_raw.get("exe") or ""
     gw_db_spec = environ.get("WEBQUOTA_DB_PATH") or gw_raw.get("db_path") or "data/gemini.db"
     gw_cfg_spec = (environ.get("WEBQUOTA_GATEWAY_CONFIG") or gw_raw.get("config_file") or "").strip()
     if gw_cfg_spec:
@@ -777,7 +1042,7 @@ def load_stack_config(
     gateway = GatewaySettings(
         host=gw_host,
         port=gw_port,
-        exe=expand_path(gw_exe_spec, resolved_root),
+        exe=resolve_gateway_exe(resolved_root, gw_exe_spec),
         db_path=expand_path(gw_db_spec, resolved_root),
         config_file=gw_cfg_file,
         extra_args=gw_extra,
@@ -914,7 +1179,30 @@ def load_stack_config(
         probe=probe_proxy,
         tcp_probe_fn=tcp_probe_fn,
     )
-    proxy = ProxySettings(enabled=px_enabled, url=px_url, host=px_host, port=px_port)
+    env_pool_json = environ.get("WEBQUOTA_PROXY_POOL_JSON", "").strip()
+    px_pool = parse_proxy_pool(env_pool_json) if env_pool_json else ()
+    if not px_pool and not env_pool_json:
+        px_pool = parse_proxy_pool(px_raw.get("pool"))
+    elif not px_pool and env_pool_json:
+        # Invalid or empty env JSON safely falls back to file pool only on JSON parse error
+        try:
+            parsed_env_pool = json.loads(env_pool_json)
+            if not isinstance(parsed_env_pool, list):
+                px_pool = parse_proxy_pool(px_raw.get("pool"))
+        except ValueError:
+            px_pool = parse_proxy_pool(px_raw.get("pool"))
+    px_strict = _parse_bool(
+        environ.get("WEBQUOTA_PROXY_STRICT_BINDING"),
+        _parse_bool(px_raw.get("strict_binding"), False),
+    )
+    proxy = ProxySettings(
+        enabled=px_enabled,
+        url=px_url,
+        host=px_host,
+        port=px_port,
+        pool=px_pool,
+        strict_binding=px_strict,
+    )
 
     # Python
     py_exe_spec = (environ.get("WEBQUOTA_PYTHON") or py_raw.get("executable") or "auto").strip()
@@ -975,7 +1263,7 @@ def load_stack_config(
     lab = LabSettings(
         enabled=lab_enabled,
         exe=discover_lab_exe(resolved_root, lab_exe_spec),
-        appdata_dir=resolve_lab_appdata(resolved_root, lab_appdata_spec),
+        appdata_dir=resolve_lab_appdata(resolved_root, lab_appdata_spec, env=environ),
         orig_gemini_dir=resolve_orig_gemini_dir(resolved_root, orig_gem_spec),
         extra_args=lab_extra,
         open_admin_panel_when_no_accounts=_parse_bool(lb_raw.get("open_admin_panel_when_no_accounts"), True),

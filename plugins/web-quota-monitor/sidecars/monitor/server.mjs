@@ -4,6 +4,7 @@
  * Uses native `sidecar_sdk` inside Antigravity Lab, and cleanly supports standalone mode for tests.
  */
 import http from 'node:http';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createQuotaService } from './quota_service.mjs';
@@ -11,13 +12,20 @@ import { renderMonitorHtml } from './ui.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
-function resolveDataDir() {
-  if (process.env.ANTIGRAVITY_SIDECAR_DATA_DIR) {
-    return process.env.ANTIGRAVITY_SIDECAR_DATA_DIR;
+function resolveDataDir(env = process.env, platform = process.platform, homeDir = os.homedir()) {
+  if (env.ANTIGRAVITY_SIDECAR_DATA_DIR) {
+    return env.ANTIGRAVITY_SIDECAR_DATA_DIR;
   }
-  const appData = process.env.APPDATA || '';
-  if (appData) {
-    return path.join(appData, 'AGY Lab', 'gemini', 'agy-lab', 'sidecar_data', 'web-quota-monitor', 'monitor', 'data');
+  const sub = ['AGY Lab', 'gemini', 'agy-lab', 'sidecar_data', 'web-quota-monitor', 'monitor', 'data'];
+  if (platform === 'win32' && env.APPDATA) {
+    return path.join(env.APPDATA, ...sub);
+  }
+  if (platform === 'darwin' && homeDir) {
+    return path.join(homeDir, 'Library', 'Application Support', ...sub);
+  }
+  if (platform !== 'win32' && (env.XDG_CONFIG_HOME || homeDir)) {
+    const cfgHome = env.XDG_CONFIG_HOME || path.join(homeDir, '.config');
+    return path.join(cfgHome, ...sub);
   }
   return path.join(__dirname, '.data');
 }
