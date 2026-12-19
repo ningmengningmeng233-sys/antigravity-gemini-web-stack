@@ -1,0 +1,33 @@
+{
+  "command": "node",
+  "args": [
+    "server.mjs"
+  ],
+  "env": {
+    "NODE_USE_ENV_PROXY": "0",
+    "WEBQUOTA_ROOT": ""
+  },
+  "restart_policy": "always",
+  "display_name": "网页额度监控",
+  "description": "查看 Gemini 网页版账号池 5 小时与 7 天周剩余额度、回充倒计时、12 小时/7 天消耗趋势、本地网关水位与一键开关检测账号。",
+  "has_web_ui": true,
+  "agent_permissions": {
+    "allows_user_interactions": true
+  },
+  "ui_config": {
+    "display_name": "网页额度监控",
+    "views": [
+      {
+        "title": "网页额度监控",
+        "path": "/?view=sidebar",
+        "entrypoint": "SIDECAR_UI_ENTRYPOINT_SIDEBAR"
+      },
+      {
+        "title": "网页额度监控",
+        "path": "/",
+        "entrypoint": "SIDECAR_UI_ENTRYPOINT_AUX_PANE",
+        "show_in_toolbar": true
+      }
+    ]
+  }
+}

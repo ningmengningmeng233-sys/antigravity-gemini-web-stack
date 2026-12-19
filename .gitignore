@@ -1,0 +1,45 @@
+# Secrets & per-machine local credentials (NEVER commit)
+api-key.txt
+admin-token.txt
+admin-token*.txt
+cookie*.txt
+cookies*.json
+
+# Local runtime state, databases, logs, locks & backups
+data/
+*.db
+*.db-wal
+*.db-shm
+backups/
+logs/
+*.log
+*.jsonl
+*.jsonl.*
+start-log.txt
+maintenance.lock
+quota-cache.json
+quota-rate.json
+quota-prefs.json
+
+# Per-machine user configs (templates are *.example.json)
+config.json
+stack-config.json
+config.backup-*.json
+*.bak-*
+
+# Compiled binaries & portable runtimes (prebuilt binary is distributed via GitHub Releases)
+*.exe
+*.dll
+runtime/
+build/
+dist/
+
+# Python / Node / Go / IDE caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+node_modules/
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

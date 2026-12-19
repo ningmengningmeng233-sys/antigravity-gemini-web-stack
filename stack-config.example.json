@@ -1,0 +1,75 @@
+{
+  "gateway": {
+    "host": "127.0.0.1",
+    "port": 8083,
+    "exe": "gemini-web2api-go.exe",
+    "db_path": "data/gemini.db",
+    "config_file": "config.json",
+    "extra_args": []
+  },
+  "relay": {
+    "host": "127.0.0.1",
+    "port": 8084,
+    "context_length": 1000000,
+    "max_inline_prompt_bytes": 3800000,
+    "allowed_routes": [
+      "GET /_relay/health",
+      "GET /v1/models",
+      "POST /v1/chat/completions",
+      "POST /v1/messages",
+      "POST /mcp"
+    ],
+    "observability_log_path": "relay-observe.jsonl",
+    "observability_max_bytes": 10485760,
+    "observability_backup_count": 3,
+    "observability_retention_days": 7,
+    "budget_c_read_bytes": 480000,
+    "budget_reserve_bytes": 4000,
+    "budget_inline_target_bytes": 124000,
+    "enable_overflow_400": false,
+    "guard_prelude_ms": 250.0,
+    "guard_content_ms": 180.0,
+    "guard_max_readers": 8
+  },
+  "relay_policy": {
+    "budget_mode": "apply",
+    "overflow_mode": "window",
+    "guard_mode": "observe",
+    "anchor": false
+  },
+  "proxy": {
+    "url": "auto",
+    "candidates": [
+      "http://127.0.0.1:7897",
+      "http://127.0.0.1:7890",
+      "http://127.0.0.1:10809",
+      "http://127.0.0.1:10808"
+    ],
+    "fallback": "http://127.0.0.1:7897"
+  },
+  "python": {
+    "executable": "auto",
+    "windowless": "auto"
+  },
+  "watchdog": {
+    "enabled": true,
+    "interval_sec": 10.0,
+    "restart_cooldown_sec": 15.0,
+    "proxy_reset_debounce_sec": 20.0,
+    "mutex_name": "",
+    "maintenance_lock_path": "maintenance.lock",
+    "failure_threshold": 3,
+    "max_restarts_per_window": 2,
+    "restart_window_sec": 600.0
+  },
+  "lab": {
+    "enabled": true,
+    "exe": "auto",
+    "appdata_dir": "auto",
+    "orig_gemini_dir": "auto",
+    "extra_args": [
+      "--remote-debugging-port=0"
+    ],
+    "open_admin_panel_when_no_accounts": true
+  }
+}
