@@ -91,17 +91,32 @@ def test_proxy_auto_probe_picks_first_reachable_or_fallback(tmp_path):
 def test_bundled_python_and_lab_discovery(tmp_path):
     rc = load_module("runtime_config.py", "runtime_config_disc_test")
     py_dir = tmp_path / "runtime" / "python"
-    py_dir.mkdir(parents=True)
-    (py_dir / "python.exe").write_bytes(b"")
-    (py_dir / "pythonw.exe").write_bytes(b"")
+    if sys.platform == "win32":
+        py_dir.mkdir(parents=True)
+        expected_py = py_dir / "python.exe"
+        expected_pyw = py_dir / "pythonw.exe"
+        expected_py.write_bytes(b"")
+        expected_pyw.write_bytes(b"")
+        lab_exe = tmp_path / "app" / "Antigravity Lab" / "Antigravity Lab.exe"
+    elif sys.platform == "darwin":
+        (py_dir / "bin").mkdir(parents=True)
+        expected_py = py_dir / "bin" / "python3"
+        expected_pyw = expected_py
+        expected_py.write_bytes(b"")
+        lab_exe = tmp_path / "app" / "Antigravity Lab.app" / "Contents" / "MacOS" / "Antigravity Lab"
+    else:
+        (py_dir / "bin").mkdir(parents=True)
+        expected_py = py_dir / "bin" / "python3"
+        expected_pyw = expected_py
+        expected_py.write_bytes(b"")
+        lab_exe = tmp_path / "app" / "Antigravity Lab" / "antigravity-lab"
 
-    lab_exe = tmp_path / "app" / "Antigravity Lab" / "Antigravity Lab.exe"
     lab_exe.parent.mkdir(parents=True)
     lab_exe.write_bytes(b"")
 
     cfg = rc.load_stack_config(root=tmp_path, env={}, probe_proxy=False)
-    assert cfg.python.executable == (py_dir / "python.exe").resolve()
-    assert cfg.python.windowless == (py_dir / "pythonw.exe").resolve()
+    assert cfg.python.executable == expected_py.resolve()
+    assert cfg.python.windowless == expected_pyw.resolve()
     assert cfg.lab.exe == lab_exe.resolve()
     assert cfg.watchdog.mutex_name == rc.LEGACY_DEFAULT_MUTEX
 
@@ -216,7 +231,7 @@ def test_stack_ctl_config_and_init_secrets_json(tmp_path, capsys):
 def test_custom_db_path_forwarded_to_gateway_spawn(tmp_path):
     rc = load_module("runtime_config.py", "runtime_config_db_test")
     wd = load_module("service-watchdog.py", "service_watchdog_db_test")
-    (tmp_path / "gemini-web2api-go.exe").write_bytes(b"")
+    (tmp_path / rc.default_gateway_exe_name()).write_bytes(b"")
     (tmp_path / "tools").mkdir()
     (tmp_path / "tools" / "local-relay.py").write_text("", encoding="utf-8")
 
