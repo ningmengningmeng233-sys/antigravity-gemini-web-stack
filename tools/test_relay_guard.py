@@ -1080,8 +1080,15 @@ def test_v21_wo04_observe_mode_passive_signal_coverage_across_all_tool_choices(t
                     resp.read()
 
         assert len(up_calls) == len(cases)  # Zero retries in observe mode
-        rows = [json.loads(ln) for ln in obs_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
-        finals = [r for r in rows if r.get("final")]
+        deadline = time.monotonic() + 1.5
+        finals: list[dict[str, Any]] = []
+        while time.monotonic() < deadline:
+            if obs_log.exists():
+                rows = [json.loads(ln) for ln in obs_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
+                finals = [r for r in rows if r.get("final")]
+                if len(finals) >= len(cases):
+                    break
+            time.sleep(0.02)
         assert len(finals) == len(cases)
         for (label, _, _), r in zip(cases, finals):
             assert r.get("guard_checked") is True

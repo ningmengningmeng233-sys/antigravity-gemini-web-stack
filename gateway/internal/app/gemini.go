@@ -595,15 +595,28 @@ type fileRef struct {
 // ctx 是客户端请求的 context：客户端断开后中止上游读取、上传和重试等待，不再替
 // 已经走掉的请求生成（否则账号照样被占用、重试还会再发一次，限流名额也一直占着）。
 // 取消导致的失败不记进代理 / cookie 健康度，那不是它们的错。
+// strictAccountTries 返回单次请求在 strict_model 降级换号时的最大尝试账号数：
+// 至少 maxCookieTries（3），若池中启用账号在 4..8 之间则允许试完池中全部启用账号（如 4 号池不漏掉第 4 个健康号）。
+func strictAccountTries() int {
+	_, enabled := accountCount()
+	if enabled > maxCookieTries {
+		if enabled > 8 {
+			return 8
+		}
+		return enabled
+	}
+	return maxCookieTries
+}
+
 func streamGenerateWithFiles(ctx context.Context, prompt string, pc promptCtx, mc ModelConfig, pending []pendingUpload,
 	onDelta, onReasoning func(string), stopWhen func(string) bool) (*StreamResult, error) {
-	// strict_model 换号：被降级的号记冷却、本次排除，换下一个号重来。上限跟 XSRF 换号
-	// 一样是 maxCookieTries——连着几个号都降级，说明池子整体见底，不是撞上个别号。
+	// strict_model 换号：被降级的号记冷却、本次排除，换下一个号重来。
 	exclude := map[int64]bool{}
 	var res *StreamResult
 	var err error
 	fbSwitches := 0
-	for try := 0; try < maxCookieTries; try++ {
+	maxTries := strictAccountTries()
+	for try := 0; try < maxTries; try++ {
 		next, nextErr := streamGenerateOnce(ctx, prompt, pc, mc, pending, onDelta, onReasoning, stopWhen, exclude)
 		var exhausted *ModelDowngradedError
 		if try > 0 && errors.As(nextErr, &exhausted) && exhausted.Reported == "" {
@@ -644,6 +657,9 @@ func streamGenerateOnce(ctx context.Context, prompt string, pc promptCtx, mc Mod
 		return nil, err
 	}
 	var acct *CookieAccount
+	releaseAcct := func() {}
+	defer func() { releaseAcct() }()
+
 	skip := exclude
 	if mc.PinAccountID > 0 {
 		a := accountByID(mc.PinAccountID)
@@ -656,13 +672,14 @@ func streamGenerateOnce(ctx context.Context, prompt string, pc promptCtx, mc Mod
 			return res, &pinnedAccountError{ID: mc.PinAccountID}
 		}
 		acct = a
+		releaseAcct = acquireAccountInFlight(a.ID)
 	} else if !anonFirstEligible(mc, len(pending) > 0) || tokensExceed(prompt, freeContextTokens) {
 		// 匿名优先也不走匿名：正文超过匿名的上限，只有付费号读得下
-		a, s, err := pickAccountForModel(mc, skipFreeAccountsFor(prompt, exclude))
+		a, rel, s, err := acquireAccountForModel(mc, skipFreeAccountsFor(prompt, exclude))
 		if err != nil {
 			return &StreamResult{}, err
 		}
-		acct, skip = a, s
+		acct, releaseAcct, skip = a, rel, s
 	}
 	preferProxy := int64(0)
 	if acct != nil {
@@ -693,11 +710,14 @@ func streamGenerateOnce(ctx context.Context, prompt string, pc promptCtx, mc Mod
 		}
 		for !slotOK && errors.As(slotErr, &bindErr) && bindErr.Bound {
 			busy[acct.ID] = true
-			next, ok := pickCookieAccountExcept(busy)
+			releaseAcct()
+			releaseAcct = func() {}
+			next, nextRel, ok := acquireCookieAccountExcept(busy)
 			if !ok {
 				break
 			}
 			acct = next
+			releaseAcct = nextRel
 			p, slotOK, slotErr = acquireSlot(acct.ProxyID)
 		}
 		skip = busy
@@ -785,6 +805,8 @@ func streamGenerateOnce(ctx context.Context, prompt string, pc promptCtx, mc Mod
 		}
 		lastCookieErr = err
 		logf("[cookie] 账号 #%d 不可用，换下一个：%v", acct.ID, err)
+		releaseAcct()
+		releaseAcct = func() {}
 		if mc.PinAccountID > 0 {
 			acct = nil // pinned: never switch to another account mid-conversation
 			continue
@@ -801,7 +823,7 @@ func streamGenerateOnce(ctx context.Context, prompt string, pc promptCtx, mc Mod
 		// （见 pickCookieAccountWhere）。取不到时返回 nil，循环自然结束。
 		var moved Proxy
 		movedOK := false
-		acct, _ = pickCookieAccountWhere(next, func(a *CookieAccount) bool {
+		acct, releaseAcct, _ = acquireCookieAccountWhere(next, func(a *CookieAccount) bool {
 			if !strictBoundElsewhere(a, picked.ID) {
 				return true
 			}
@@ -1106,7 +1128,7 @@ func streamGenerateOnce(ctx context.Context, prompt string, pc promptCtx, mc Mod
 				return attrib(serr)
 			}
 		}
-		lh.stop.Store(false)
+		lh.resetAttempt()
 		var statusCode int
 		var raw []byte
 		var ttfb int64
@@ -1195,8 +1217,8 @@ func streamGenerateOnce(ctx context.Context, prompt string, pc promptCtx, mc Mod
 					geminiHeaders["x-goog-ext-525005358-jspb"] = sessionHeader
 					attempt--
 					continue
-				} else if xsrfErrBlamesCookie(e) {
-					markCookieByStatus(cookieID, 401, e.Error())
+				} else {
+					markXSRFFailure(cookieID, e)
 				}
 			}
 			if handled, uerr := reuploadCachedOn1100(string(raw)); handled {
@@ -1208,10 +1230,10 @@ func streamGenerateOnce(ctx context.Context, prompt string, pc promptCtx, mc Mod
 			}
 			lastErr = fmt.Errorf("upstream HTTP %d: %s", statusCode, truncate(string(raw), 200))
 			lastStatus = statusCode
-			if pickedOK {
+			if pickedOK && httpStatusBlamesProxy(statusCode, raw) {
 				recordProxyResult(picked.ID, false, lastErr.Error())
 			}
-			if tracker.emitted != "" || rtracker.emitted != "" {
+			if statusCode == 401 || statusCode == 403 || tracker.emitted != "" || rtracker.emitted != "" {
 				break
 			}
 			if attempt < rtCfg().RetryAttempts-1 {
@@ -1283,6 +1305,21 @@ func streamGenerateOnce(ctx context.Context, prompt string, pc promptCtx, mc Mod
 			}
 			continue
 		}
+		// 兜底核验整包响应模型身份（覆盖未逐行回调的测试桩或合并帧）：若降级立即返回以触发换号，不误记代理成功。
+		if strictCheck != nil {
+			if derr := strictCheck(string(raw)); derr != nil {
+				var mde *ModelDowngradedError
+				if errors.As(derr, &mde) {
+					res, _ := attrib(nil)
+					res.UpstreamModel = mde.Reported
+					res.TotalMs = time.Since(t0).Milliseconds()
+					res.Emitted, res.EmittedReasoning = tracker.emitted, rtracker.emitted
+					return res, derr
+				}
+				return attrib(derr)
+			}
+		}
+		lh.flushPending()
 		if pickedOK {
 			recordProxyResult(picked.ID, true, "")
 		}
@@ -1403,7 +1440,24 @@ func useImagePageProtocol(mc ModelConfig) bool {
 type lineHandler struct {
 	tracker, rtracker *deltaTracker
 	stop              atomic.Bool
+	verified          bool
+	pending           []string
+	gateHoldSince     time.Time
+	flushFn           func()
 	cb                func(string) error // nil 表示不需要逐行处理
+}
+
+func (lh *lineHandler) resetAttempt() {
+	lh.stop.Store(false)
+	lh.verified = false
+	lh.pending = nil
+	lh.gateHoldSince = time.Time{}
+}
+
+func (lh *lineHandler) flushPending() {
+	if lh.flushFn != nil {
+		lh.flushFn()
+	}
 }
 
 func newLineHandler(onDelta, onReasoning func(string), stopWhen func(string) bool, check func(string) error) *lineHandler {
@@ -1415,16 +1469,7 @@ func newLineHandler(onDelta, onReasoning func(string), stopWhen func(string) boo
 	if onDelta == nil {
 		watch = &deltaTracker{}
 	}
-	lh.cb = func(line string) error {
-		if check != nil {
-			if err := check(line); err != nil {
-				return err
-			}
-		}
-		// 出错话术在吐给客户端之前拦下，中断读取走重试。
-		if failureReplyInLine(line) {
-			return errUpstreamFailureReply
-		}
+	emitLine := func(line string) {
 		// 思考链先推完才轮到正文，所以先处理它，客户端拿到的顺序才对。
 		if onReasoning != nil {
 			if r := reasoningInLine(line); r != "" {
@@ -1434,7 +1479,7 @@ func newLineHandler(onDelta, onReasoning func(string), stopWhen func(string) boo
 			}
 		}
 		if onDelta == nil && stopWhen == nil {
-			return nil
+			return
 		}
 		grew := false
 		for _, t := range renderedTextsInLine(line, false) {
@@ -1448,6 +1493,55 @@ func newLineHandler(onDelta, onReasoning func(string), stopWhen func(string) boo
 		if grew && stopWhen != nil && stopWhen(watch.emitted) {
 			lh.stop.Store(true)
 		}
+	}
+	// strict_model 开启且存在流式输出回调时：在首次从帧中看到模型身份并通过 check 之前，
+	// 暂存先到达的思考帧/早到帧，避免被降级模型（如 Helium High）先吐思考链锁死 SSE 流导致无法换号。
+	needVerifyGate := check != nil && (onDelta != nil || onReasoning != nil)
+	lh.flushFn = func() {
+		if !needVerifyGate || lh.verified || len(lh.pending) == 0 {
+			return
+		}
+		lh.verified = true
+		lines := lh.pending
+		lh.pending = nil
+		for _, p := range lines {
+			emitLine(p)
+		}
+	}
+	lh.cb = func(line string) error {
+		if check != nil {
+			if err := check(line); err != nil {
+				return err
+			}
+		}
+		// 出错话术在吐给客户端之前拦下，中断读取走重试。
+		if failureReplyInLine(line) {
+			return errUpstreamFailureReply
+		}
+		if needVerifyGate && !lh.verified {
+			modelName := extractUpstreamModel(line)
+			if modelName == "" {
+				if line != "" {
+					if lh.gateHoldSince.IsZero() && onReasoning != nil && reasoningInLine(line) != "" {
+						lh.gateHoldSince = time.Now()
+					}
+					lh.pending = append(lh.pending, line)
+				}
+				return nil
+			}
+			lh.verified = true
+			if !lh.gateHoldSince.IsZero() {
+				logf("[strict_model] 模型身份已确认（%s），放行暂存思考帧（gate_hold_ms=%d）",
+					modelName, time.Since(lh.gateHoldSince).Milliseconds())
+				lh.gateHoldSince = time.Time{}
+			}
+			lines := lh.pending
+			lh.pending = nil
+			for _, p := range lines {
+				emitLine(p)
+			}
+		}
+		emitLine(line)
 		return nil
 	}
 	return lh

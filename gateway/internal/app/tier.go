@@ -94,18 +94,25 @@ func fetchUsage(cookie, sapisid, xsrf, proxyURL string, authuser int) (string, e
 
 // accountQuotaReset 现查一次账号用量：有额度桶用完时返回其中最晚的重置时间，ok=false 表示
 // 没有桶用完或者查不到。不走档位缓存——要的是降级这一刻的剩余量。
+// 统一经 viaSlot 取出口（与 /admin/api/quota 一致），避免账号未绑固定 ProxyID 时退成裸直连超时而锁死 2 小时。
 func accountQuotaReset(accountID int64) (time.Time, bool) {
 	a := accountByID(accountID)
 	if a == nil || a.Cookie == "" {
 		return time.Time{}, false
 	}
-	proxyURL := proxyURLByID(a.ProxyID)
-	xsrf, err := getXSRF(a.Cookie, a.AuthUser, proxyURL)
-	if err != nil || xsrf == "" {
-		logf("[strict_model] 账号 #%d 查用量拿不到 XSRF: %v", accountID, err)
-		return time.Time{}, false
-	}
-	body, err := fetchUsage(a.Cookie, extractSAPISID(a.Cookie), xsrf, proxyURL, a.AuthUser)
+	var body string
+	err := viaSlot(*a, func(proxyURL string) error {
+		xsrf, err := getXSRF(a.Cookie, a.AuthUser, proxyURL)
+		if err != nil || xsrf == "" {
+			if err == nil {
+				err = fmt.Errorf("no XSRF token")
+			}
+			return err
+		}
+		var ferr error
+		body, ferr = fetchUsageFn(a.Cookie, extractSAPISID(a.Cookie), xsrf, proxyURL, a.AuthUser)
+		return ferr
+	})
 	if err != nil {
 		logf("[strict_model] 账号 #%d 查用量失败: %v", accountID, err)
 		return time.Time{}, false
@@ -113,14 +120,17 @@ func accountQuotaReset(accountID int64) (time.Time, bool) {
 	return exhaustedQuotaReset(body)
 }
 
-// exhaustedQuotaReset 从 jSf9Qc 响应里找用完的额度桶（5 小时 / 每周），返回最晚的重置时间。
+// exhaustedQuotaReset 从 jSf9Qc 响应里解析配额重置时间。
 // 桶形如 [剩余, 已用比例, 窗口, [[重置秒, 纳秒]], null, null, 满额]。
 //
-// 「用完」按剩余 <= 0 或已用比例 >= 0.99 判：剩余量是从满额往下减的（2026-10-20 实测），
-// 但还没实际观察过用完那一刻的值，JSPB 对 0 可能省成 null，所以 null 也算 0；每条消息按
-// 模型扣几十个单位，剩一点点时也会降级，所以比例留了 1% 的余量。
+// 两级判据（防止周桶高水位把仅 5h 桶耗尽的账号误锁 24h）：
+//  1. 真用完（remaining <= 0 或 used >= 0.99）：在所有真用完的桶里取**最晚**重置时间
+//     （若只有 5h 桶用完而周桶 0.92 仍有余量，仅命中 5h 桶；若两桶都耗尽则等较晚的周桶解冻）。
+//  2. 高水位兜底（无任何桶真用完时，看 0.90 <= used < 0.99 的桶）：高阶模型单次扣点大，剩 <10% 时
+//     可能提前触发降级，此时在命中的高水位桶里取**最早**重置时间，窗口一刷新即恢复可用。
 func exhaustedQuotaReset(body string) (time.Time, bool) {
-	var latest time.Time
+	var latestExhausted time.Time
+	var earliestHighWater time.Time
 	for _, p := range wrbPayloads(body) {
 		if len(p) < 2 {
 			continue
@@ -133,7 +143,8 @@ func exhaustedQuotaReset(body string) (time.Time, bool) {
 			}
 			remaining, _ := b[0].(float64)
 			used, _ := b[1].(float64)
-			if remaining > 0 && used < 0.99 {
+			exhausted := remaining <= 0 || used >= 0.99
+			if !exhausted && used < 0.90 {
 				continue
 			}
 			ts, _ := b[3].([]any)
@@ -148,12 +159,20 @@ func exhaustedQuotaReset(body string) (time.Time, bool) {
 			if sec <= 0 {
 				continue
 			}
-			if t := time.Unix(int64(sec), 0); t.After(latest) {
-				latest = t
+			t := time.Unix(int64(sec), 0)
+			if exhausted {
+				if t.After(latestExhausted) {
+					latestExhausted = t
+				}
+			} else if earliestHighWater.IsZero() || t.Before(earliestHighWater) {
+				earliestHighWater = t
 			}
 		}
 	}
-	return latest, !latest.IsZero()
+	if !latestExhausted.IsZero() {
+		return latestExhausted, true
+	}
+	return earliestHighWater, !earliestHighWater.IsZero()
 }
 
 func parseTierPayload(body string) (int, error) {

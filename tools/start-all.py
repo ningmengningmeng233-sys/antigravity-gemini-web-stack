@@ -58,7 +58,7 @@ DETACHED_GUI = (
 _LOOPBACK_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 # Active context pointers so legacy 0/1-arg helper functions remain test-compatible
-_ACTIVE_ADMIN_BASE = "http://127.0.0.1:8083"
+_ACTIVE_ADMIN_BASE = f"http://{_RC.DEFAULT_GATEWAY_HOST}:{_RC.DEFAULT_GATEWAY_PORT}"
 _ACTIVE_MUTEX_NAME = _RC.LEGACY_DEFAULT_MUTEX
 _ACTIVE_DB_PATH: Path | None = None
 _ACTIVE_LAB_IMAGE = "Antigravity Lab.exe"

@@ -891,15 +891,19 @@ class AnthropicSSETranslator:
         requested_model: str = "",
         message_id: str | None = None,
         include_thoughts: bool = True,
+        drop_late_reasoning: bool = True,
     ) -> None:
         self._model = requested_model
         self._msg_id = message_id or f"msg_{int(time.time() * 1000)}_{secrets.token_hex(6)}"
         self._include_thoughts = bool(include_thoughts)
+        self._drop_late_reasoning = bool(drop_late_reasoning)
         self._decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
         self._buf = ""
 
         self._started = False
         self._finished = False
+        self._saw_output = False
+        self.dropped_late_reasoning_count = 0
         self._next_block_index = 0
         self._open_block_index: int | None = None
         self._open_block_type: str | None = None  # "thinking" | "text" | "tool_use"
@@ -1068,14 +1072,22 @@ class AnthropicSSETranslator:
         out.append(_sse_event("message_stop", {"type": "message_stop"}))
 
     def _handle_event(self, raw_event: str, out: list[str]) -> None:
+        lines = raw_event.splitlines()
         data_lines: list[str] = []
-        for line in raw_event.splitlines():
+        has_comment = False
+        for line in lines:
             if line.startswith("data:"):
                 val = line[5:]
                 if val.startswith(" "):
                     val = val[1:]
                 data_lines.append(val)
+            elif line.startswith(":"):
+                has_comment = True
         if not data_lines:
+            # Safely forward SSE keepalive comments (e.g. `: ping`) after headers are committed
+            # without altering message_start / content_block / saw_done state.
+            if has_comment and not self._finished:
+                out.append(raw_event + "\n\n")
             return
         data_str = "\n".join(data_lines).strip()
         if not data_str:
@@ -1117,26 +1129,30 @@ class AnthropicSSETranslator:
             return
         delta = ch0.get("delta") if isinstance(ch0.get("delta"), dict) else {}
 
-        # 1. Thinking delta
+        # 1. Thinking delta (drop late isolated thinking once text or tool_use output has started)
         reasoning = delta.get("reasoning_content")
         if not isinstance(reasoning, str) or not reasoning:
             reasoning = delta.get("reasoning")
-        if self._include_thoughts and isinstance(reasoning, str) and reasoning:
-            self._open_thinking(out)
-            out.append(
-                _sse_event(
-                    "content_block_delta",
-                    {
-                        "type": "content_block_delta",
-                        "index": self._open_block_index,
-                        "delta": {"type": "thinking_delta", "thinking": reasoning},
-                    },
+        if isinstance(reasoning, str) and reasoning:
+            if self._drop_late_reasoning and self._saw_output:
+                self.dropped_late_reasoning_count += 1
+            elif self._include_thoughts:
+                self._open_thinking(out)
+                out.append(
+                    _sse_event(
+                        "content_block_delta",
+                        {
+                            "type": "content_block_delta",
+                            "index": self._open_block_index,
+                            "delta": {"type": "thinking_delta", "thinking": reasoning},
+                        },
+                    )
                 )
-            )
 
         # 2. Text delta
         text = delta.get("content")
         if isinstance(text, str) and text:
+            self._saw_output = True
             self._open_text(out)
             out.append(
                 _sse_event(
@@ -1154,6 +1170,7 @@ class AnthropicSSETranslator:
         if isinstance(tcs, list):
             for tc in tcs:
                 if isinstance(tc, dict):
+                    self._saw_output = True
                     self._emit_tool_delta(tc, out)
 
         # Role-only initial delta still opens message_start promptly

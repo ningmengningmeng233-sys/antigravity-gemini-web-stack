@@ -519,7 +519,7 @@ func stripCiteMarkers(s string) string {
 
 // stripCiteMarkersOutsideFences 只剥代码围栏外的引用标记。围栏内留给
 // decodeToolCallBody：字符串里的 [cite: n] 是参数，字符串外的才是网页标记。
-// 闭合围栏同一行后面的标记也剥掉（```[cite: 3]）。
+// 同时兼容开/闭围栏行首尾粘连 [cite_start] / [cite_end] / [cite: n] 以及单行围栏，避免 inFence 状态反转。
 func stripCiteMarkersOutsideFences(text string) string {
 	if !strings.Contains(text, "[cite") {
 		return text
@@ -527,23 +527,75 @@ func stripCiteMarkersOutsideFences(text string) string {
 	lines := strings.Split(text, "\n")
 	inFence := false
 	for i, l := range lines {
-		trimmed := strings.TrimSpace(l)
-		if strings.HasPrefix(trimmed, "```") {
-			wasIn := inFence
-			inFence = !inFence
-			if wasIn {
+		probe := strings.TrimSpace(stripCiteMarkers(l))
+		if inFence {
+			if strings.HasPrefix(probe, "```") {
+				inFence = false
 				idx := strings.Index(l, "```")
 				if idx >= 0 {
-					lines[i] = l[:idx+3] + stripCiteMarkers(l[idx+3:])
+					lines[i] = stripCiteMarkers(l[:idx]) + "```" + stripCiteMarkers(l[idx+3:])
 				}
 			}
 			continue
 		}
-		if !inFence {
-			lines[i] = stripCiteMarkers(l)
+		if first := strings.Index(l, "```"); first >= 0 {
+			restAfterOpen := l[first+3:]
+			// 同一行内既有开围栏又有闭围栏（含开围栏前带正文的同行内联围栏）：只剥首尾围栏外标记，围栏体留给 JSON 级剥离。
+			if closeRel := strings.LastIndex(restAfterOpen, "```"); closeRel >= 0 {
+				closeIdx := first + 3 + closeRel
+				lines[i] = stripCiteMarkers(l[:first]) + l[first:closeIdx+3] + stripCiteMarkers(l[closeIdx+3:])
+				continue
+			}
+			inFence = true
+			lines[i] = stripCiteMarkers(l[:first]) + stripCiteMarkers(l[first:])
+			continue
 		}
+		lines[i] = stripCiteMarkers(l)
 	}
 	return strings.Join(lines, "\n")
+}
+
+// stripCiteMarkersOutsideJSONStrings 在进入 JSON 解析器之前，剥离 JSON 字符串字面量外部的所有
+// [cite_start] / [cite_end] / [cite: ...] 标记，同时保证双引号字符串内部的参数内容原封不动。
+func stripCiteMarkersOutsideJSONStrings(s string) string {
+	if !strings.Contains(s, "[cite") {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	inStr := false
+	changed := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !inStr {
+			if c == '[' {
+				if m := repairCiteMarkerRe.FindString(s[i:]); m != "" {
+					i += len(m) - 1
+					changed = true
+					continue
+				}
+			}
+			if c == '"' {
+				inStr = true
+			}
+			b.WriteByte(c)
+			continue
+		}
+		if c == '\\' && i+1 < len(s) {
+			b.WriteByte(c)
+			b.WriteByte(s[i+1])
+			i++
+			continue
+		}
+		if c == '"' {
+			inStr = false
+		}
+		b.WriteByte(c)
+	}
+	if !changed {
+		return s
+	}
+	return b.String()
 }
 
 // holdTrailingCitePartial 扣住末尾可能还没写完的引用标记，让下一帧剥掉完整标记后
@@ -631,17 +683,19 @@ func parseToolCallsDiag(text string) (string, []ToolCall, []toolFenceDiag) {
 	return strings.TrimSpace(clean.String()), toolCalls, diags
 }
 
-// decodeToolCallBody 解析围栏体。先严格解析；失败了才按 repairToolJSON 修一遍再解析一次，
-// 所以本来就合法的 JSON 一个字节都不会被改。两次都不行返回 nil 和严格解析的错误
+// decodeToolCallBody 解析围栏体。进入 JSON 解析前先剥离字符串外部的 [cite] 标记，
+// 再走严格解析；失败了才按 repairToolJSON 修一遍再解析一次，
+// 所以本来就合法的 JSON 字符串参数一个字节都不会被改。两次都不行返回 nil 和严格解析的错误
 // （原文的错位置，比修过之后的更好对照）；body 是 null 等非对象时错误为 nil。
 func decodeToolCallBody(body string) (map[string]interface{}, error) {
+	clean := stripCiteMarkersOutsideJSONStrings(body)
 	var raw map[string]interface{}
-	strictErr := json.Unmarshal([]byte(body), &raw)
+	strictErr := json.Unmarshal([]byte(clean), &raw)
 	if strictErr == nil && raw != nil {
 		return raw, nil
 	}
 	raw = nil
-	repairErr := json.Unmarshal([]byte(repairToolJSON(body)), &raw)
+	repairErr := json.Unmarshal([]byte(repairToolJSON(clean)), &raw)
 	if repairErr == nil && raw != nil {
 		return raw, nil
 	}
@@ -822,16 +876,27 @@ var toolCallArgKeys = []string{"arguments", "parameters", "input", "args"}
 // toolCallMetaKeys 是平铺兜底时要跳过的非参数键。
 var toolCallMetaKeys = []string{"function", "type", "id", "thought"}
 
-// toolCallName 取围栏里的工具名，也认 {"function":{"name":…}} 嵌套。取不到返回空串。
+// toolCallName 取围栏里的工具名，也认 {"function":{"name":…}} 嵌套。
+// 若模型在工具名里混入了 [cite] 角标，一并剥离。取不到返回空串。
 func toolCallName(raw map[string]interface{}) string {
+	cleanName := func(s string) string {
+		if strings.Contains(s, "[cite") {
+			s = stripCiteMarkers(s)
+		}
+		return strings.TrimSpace(s)
+	}
 	for _, k := range toolCallNameKeys {
-		if s, ok := raw[k].(string); ok && strings.TrimSpace(s) != "" {
-			return strings.TrimSpace(s)
+		if s, ok := raw[k].(string); ok {
+			if n := cleanName(s); n != "" {
+				return n
+			}
 		}
 	}
 	if fn, ok := raw["function"].(map[string]interface{}); ok {
-		if s, ok := fn["name"].(string); ok && strings.TrimSpace(s) != "" {
-			return strings.TrimSpace(s)
+		if s, ok := fn["name"].(string); ok {
+			if n := cleanName(s); n != "" {
+				return n
+			}
 		}
 	}
 	return ""
@@ -863,15 +928,20 @@ func toolCallArgs(raw map[string]interface{}) string {
 	return "{}"
 }
 
-// argsObject 接受对象，或内容是 JSON 对象的字符串；缺失、null、数组、标量都返回 false。
+// argsObject 接受对象，或内容是 JSON 对象的字符串（含二次编码且带外置 [cite] 标记的字符串）；
+// 缺失、null、数组、标量都返回 false。
 func argsObject(v interface{}) (string, bool) {
 	var m map[string]interface{}
 	switch t := v.(type) {
 	case map[string]interface{}:
 		m = t
 	case string:
-		if json.Unmarshal([]byte(strings.TrimSpace(t)), &m) != nil || m == nil {
-			return "", false
+		cleaned := stripCiteMarkersOutsideJSONStrings(strings.TrimSpace(t))
+		if json.Unmarshal([]byte(cleaned), &m) != nil || m == nil {
+			m = nil
+			if json.Unmarshal([]byte(repairToolJSON(cleaned)), &m) != nil || m == nil {
+				return "", false
+			}
 		}
 	default:
 		return "", false

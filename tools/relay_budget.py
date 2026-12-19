@@ -6,7 +6,9 @@ Never alters message shells, tool_call IDs, tool names, arguments, ordering, or 
 """
 from __future__ import annotations
 
+import bisect
 import copy
+import functools
 import json
 import re
 from dataclasses import dataclass
@@ -38,6 +40,7 @@ ATTACHMENT_PART_TYPES = (
     "input_audio",
     "audio_url",
 )
+_ATTACHMENT_PART_TYPE_SET = frozenset(ATTACHMENT_PART_TYPES)
 
 # Explicit read-only tool whitelist (normalized snake_case exact match).
 # Only tools with a clear read-only, rereadable, side-effect-free contract may be folded.
@@ -133,16 +136,23 @@ _RISKY_TOOL_NAME_TOKENS = (
 
 # Explicit error / failure / diff markers in tool result -> whole group hard-protected
 _ERROR_OR_DIFF_PATTERNS = (
-    re.compile(r"traceback\s*\(most recent call last\)", re.IGNORECASE),
-    re.compile(r"\b(?:assertionerror|syntaxerror|typeerror|valueerror|keyerror|attributeerror|runtimeerror|importerror|oserror|filenotfounderror|permissionerror|timeout(?:error)?|exception)\b", re.IGNORECASE),
-    re.compile(r"(?:^|\n)\s*(?:error|fatal|panic|fail|failed)\s*:", re.IGNORECASE),
-    re.compile(r"\b(?:exit(?:ed)?\s+(?:with\s+)?code|returncode|exit_code|exit\s+status)\s*[:=]?\s*(?!0\b)[1-9][0-9]*", re.IGNORECASE),
-    re.compile(r"(?:^|\n)\s*diff\s+--git\s+", re.IGNORECASE),
-    re.compile(r"(?:^|\n)@@\s+-\d+(?:,\d+)?\s+\+\d+(?:,\d+)?\s+@@"),
-    re.compile(r"(?:^|\n)(?:\+\+\+\s+[ab]/|---\s+[ab]/)"),
-    re.compile(r"\b(?:permission denied|access is denied|conflict detected|failed tests?|\d+\s+failed)\b", re.IGNORECASE),
-    re.compile(r'"(?:ok|success)"\s*:\s*false\b', re.IGNORECASE),
+    re.compile(r"traceback\s*\(most recent call last\)", re.IGNORECASE | re.ASCII),
+    re.compile(r"\b(?:assertionerror|syntaxerror|typeerror|valueerror|keyerror|attributeerror|runtimeerror|importerror|oserror|filenotfounderror|permissionerror|timeout(?:error)?|exception)\b", re.IGNORECASE | re.ASCII),
+    re.compile(r"(?:^|\n)\s*(?:error|fatal|panic|fail|failed)\s*:", re.IGNORECASE | re.ASCII),
+    re.compile(r"\b(?:exit(?:ed)?\s+(?:with\s+)?code|returncode|exit_code|exit\s+status)\s*[:=]?\s*(?!0\b)[1-9][0-9]*", re.IGNORECASE | re.ASCII),
+    re.compile(r"(?:^|\n)\s*diff\s+--git\s+", re.IGNORECASE | re.ASCII),
+    re.compile(r"(?:^|\n)@@\s+-\d+(?:,\d+)?\s+\+\d+(?:,\d+)?\s+@@", re.ASCII),
+    re.compile(r"(?:^|\n)(?:\+\+\+\s+[ab]/|---\s+[ab]/)", re.ASCII),
+    re.compile(r"\b(?:permission denied|access is denied|conflict detected|failed tests?|\d+\s+failed)\b", re.IGNORECASE | re.ASCII),
+    re.compile(r'"(?:ok|success)"\s*:\s*false\b', re.IGNORECASE | re.ASCII),
 )
+
+_SAFE_TOOL_RE = re.compile(r"[^a-zA-Z0-9_.-]")
+_L1_ORIG_BYTES_RE = re.compile(r"原\s+(\d+)\s+B")
+_CAMEL_SPLIT_1_RE = re.compile(r"([a-z0-9])([A-Z])")
+_CAMEL_SPLIT_2_RE = re.compile(r"([A-Z]+)([A-Z][a-z])")
+_NON_ALNUM_RE = re.compile(r"[^a-zA-Z0-9]+")
+_SHORT_CONT_RE = re.compile(r"(继续|接着|确认|核对|ok|yes|go\s+on|same)", re.IGNORECASE)
 
 _UNICODE_FILENAME_RE = re.compile(
     r"[\w\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af.-]+\.[A-Za-z0-9]{1,10}",
@@ -248,7 +258,7 @@ class BudgetResult:
 
 
 def utf8_len(text: str) -> int:
-    return len(text.encode("utf-8"))
+    return len(text) if text.isascii() else len(text.encode("utf-8"))
 
 
 def utf8_slice_head(text: str, max_bytes: int) -> str:
@@ -297,7 +307,7 @@ def build_l1_folded_content(text: str, tool_name: str = "") -> str:
     head = utf8_slice_head(text, L1_HEAD_BYTES)
     tail = utf8_slice_tail(text, L1_TAIL_BYTES)
     omitted_b = max(0, orig_b - utf8_len(head) - utf8_len(tail))
-    safe_tool = re.sub(r"[^a-zA-Z0-9_.-]", "", tool_name)[:32] if tool_name else "readonly"
+    safe_tool = _SAFE_TOOL_RE.sub("", tool_name)[:32] if tool_name else "readonly"
     marker = _cap_marker(
         f"{L1_MARKER_TAG} 原 {orig_b} B, 已略中段 {omitted_b} B, 工具={safe_tool}; 如需中段请重读]"
     )
@@ -310,10 +320,11 @@ def build_l3_compact_marker(text: str, tool_name: str = "") -> str:
         return text
     orig_b = utf8_len(text)
     # Preserve original byte count if already L1-folded
-    m = re.search(r"原\s+(\d+)\s+B", text)
-    if L1_MARKER_TAG in text and m:
-        orig_b = int(m.group(1))
-    safe_tool = re.sub(r"[^a-zA-Z0-9_.-]", "", tool_name)[:32] if tool_name else "readonly"
+    if L1_MARKER_TAG in text:
+        m = _L1_ORIG_BYTES_RE.search(text)
+        if m:
+            orig_b = int(m.group(1))
+    safe_tool = _SAFE_TOOL_RE.sub("", tool_name)[:32] if tool_name else "readonly"
     return _cap_marker(
         f"{L3_MARKER_TAG} 原 {orig_b} B, 工具={safe_tool}, 仅保留调用壳与ID; 如需内容请重新调用只读工具读取]"
     )
@@ -323,7 +334,7 @@ def _message_has_attachment(msg: dict) -> bool:
     content = msg.get("content")
     if not isinstance(content, list):
         return False
-    return any(isinstance(p, dict) and p.get("type") in ATTACHMENT_PART_TYPES for p in content)
+    return any(isinstance(p, dict) and p.get("type") in _ATTACHMENT_PART_TYPE_SET for p in content)
 
 
 def _message_text_for_scan(msg: dict) -> str:
@@ -361,13 +372,13 @@ def estimate_message_bytes(msg: dict) -> int:
                 ptype = part.get("type")
                 if ptype in ("text", "input_text") and isinstance(part.get("text"), str):
                     total += utf8_len(part["text"])
-                elif ptype in ATTACHMENT_PART_TYPES:
+                elif ptype in _ATTACHMENT_PART_TYPE_SET:
                     total += 64
             elif isinstance(part, str):
                 total += utf8_len(part)
     tcs = msg.get("tool_calls")
     if isinstance(tcs, list) and tcs:
-        total += len(json.dumps(tcs, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+        total += utf8_len(json.dumps(tcs, ensure_ascii=False, separators=(",", ":")))
     return total
 
 
@@ -386,19 +397,20 @@ def estimate_outbound_prompt_bytes(payload: dict) -> int:
     if isinstance(messages, list):
         total += sum(estimate_message_bytes(m) for m in messages if isinstance(m, dict))
     if isinstance(tools, list) and tools:
-        total += len(json.dumps(tools, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+        total += utf8_len(json.dumps(tools, ensure_ascii=False, separators=(",", ":")))
     return total
 
 
+@functools.lru_cache(maxsize=512)
 def _normalize_tool_name(name: str) -> str:
     """Normalize camelCase / PascalCase / kebab-case / dotted tool names to snake_case."""
     if not name or not name.strip():
         return ""
     s = name.strip()
     # Split camelCase & PascalCase boundaries before lowercasing (e.g. writeFile -> write_file)
-    s = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", s)
-    s = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1_\2", s)
-    s = re.sub(r"[^a-zA-Z0-9]+", "_", s).strip("_").lower()
+    s = _CAMEL_SPLIT_1_RE.sub(r"\1_\2", s)
+    s = _CAMEL_SPLIT_2_RE.sub(r"\1_\2", s)
+    s = _NON_ALNUM_RE.sub("_", s).strip("_").lower()
     return s
 
 
@@ -466,9 +478,25 @@ def is_whitelisted_readonly_tool(name: str, tool_specs: dict[str, dict[str, Any]
 def _has_error_or_diff(text: str) -> bool:
     if not text:
         return False
-    for pat in _ERROR_OR_DIFF_PATTERNS:
-        if pat.search(text):
-            return True
+    low = text.lower()
+    if "traceback" in low and _ERROR_OR_DIFF_PATTERNS[0].search(text):
+        return True
+    if ("error" in low or "exception" in low or "timeout" in low) and _ERROR_OR_DIFF_PATTERNS[1].search(text):
+        return True
+    if ":" in low and ("error" in low or "fatal" in low or "panic" in low or "fail" in low) and _ERROR_OR_DIFF_PATTERNS[2].search(text):
+        return True
+    if ("exit" in low or "returncode" in low) and _ERROR_OR_DIFF_PATTERNS[3].search(text):
+        return True
+    if "--git" in low and _ERROR_OR_DIFF_PATTERNS[4].search(text):
+        return True
+    if "@@" in low and _ERROR_OR_DIFF_PATTERNS[5].search(text):
+        return True
+    if ("+++" in low or "---" in low) and _ERROR_OR_DIFF_PATTERNS[6].search(text):
+        return True
+    if ("denied" in low or "conflict" in low or "failed" in low) and _ERROR_OR_DIFF_PATTERNS[7].search(text):
+        return True
+    if "false" in low and _ERROR_OR_DIFF_PATTERNS[8].search(text):
+        return True
     return False
 
 
@@ -552,7 +580,7 @@ def _collect_active_reference_text(messages: list[dict], user_indices: list[int]
         prev_text = _message_text_for_scan(messages[prev_u_idx]).strip()
         is_cont = bool(_CONTINUATION_REF_RE.search(cur_user_text)) or (
             len(cur_user_text) <= 24
-            and bool(re.search(r"(继续|接着|确认|核对|ok|yes|go\s+on|same)", cur_user_text, re.IGNORECASE))
+            and bool(_SHORT_CONT_RE.search(cur_user_text))
         )
         is_prev_strong = steps_back == 0 and bool(_STRONG_RETENTION_INTENT_RE.search(prev_text))
         if is_cont or is_prev_strong:
@@ -592,15 +620,9 @@ def _analyze_tool_groups(
             if isinstance(cid, str) and cid:
                 tool_msgs_by_id.setdefault(cid, []).append(idx)
 
-    # Determine which user turn index (0-based among user_indices) each message belongs to
+    # Determine which user turn index (0-based among user_indices) each message belongs to in O(log T)
     def user_turn_of(msg_idx: int) -> int:
-        turn = -1
-        for t_i, u_idx in enumerate(user_indices):
-            if u_idx <= msg_idx:
-                turn = t_i
-            else:
-                break
-        return turn
+        return bisect.bisect_right(user_indices, msg_idx) - 1
 
     groups: list[_ToolGroup] = []
     for idx, msg in enumerate(messages):
@@ -679,78 +701,134 @@ def _compute_min_protected_bytes(
     payload: dict,
     groups: list[_ToolGroup],
     config: BudgetConfig,
+    *,
+    base_bytes: int | None = None,
+    user_indices: list[int] | None = None,
 ) -> int:
-    """Compute minimum legal request bytes if all non-hard-protected, non-L3-window groups were L3-compacted."""
-    sim = copy.deepcopy(payload)
-    msgs = sim.get("messages")
+    """Compute minimum legal request bytes if all non-hard-protected, non-L3-window groups were L3-compacted.
+
+    O(eligible tool msgs) incremental byte delta — zero deepcopy, zero redundant tools JSON serialization.
+    """
+    msgs = payload.get("messages")
+    base = base_bytes if base_bytes is not None else estimate_outbound_prompt_bytes(payload)
     if not isinstance(msgs, list):
-        return estimate_outbound_prompt_bytes(sim)
-    user_indices = [i for i, m in enumerate(msgs) if isinstance(m, dict) and m.get("role") == "user"]
+        return base
+    if user_indices is None:
+        user_indices = [i for i, m in enumerate(msgs) if isinstance(m, dict) and m.get("role") == "user"]
     total_turns = len(user_indices)
     min_protected_turn = max(0, total_turns - config.l3_recent_user_turns)
     min_protected_group = max(0, len(groups) - config.l3_recent_tool_groups)
+    delta = 0
+    seen_indices: set[int] = set()
     for grp in groups:
         if grp.hard_protected:
             continue
         if grp.user_turn_idx >= min_protected_turn or grp.group_idx >= min_protected_group:
             continue
         for ti in grp.tool_msg_indices:
+            if ti in seen_indices:
+                continue
+            seen_indices.add(ti)
             msg = msgs[ti]
-            if isinstance(msg.get("content"), str):
+            orig = msg.get("content")
+            if isinstance(orig, str):
                 tname = str(msg.get("name") or (grp.tool_names[0] if grp.tool_names else ""))
-                msg["content"] = build_l3_compact_marker(msg["content"], tname)
-    return estimate_outbound_prompt_bytes(sim)
+                compacted = build_l3_compact_marker(orig, tname)
+                if compacted != orig:
+                    delta += utf8_len(compacted) - utf8_len(orig)
+    return base + delta
 
 
-def _fold_group_l1(messages: list[dict], grp: _ToolGroup) -> bool:
+def _fold_group_l1_delta(
+    messages: list[dict],
+    grp: _ToolGroup,
+    *,
+    copy_on_write: bool = False,
+) -> tuple[bool, int]:
     changed = False
-    for ti in grp.tool_msg_indices:
-        msg = messages[ti]
-        content = msg.get("content")
-        if isinstance(content, str) and utf8_len(content) > L1_TRIGGER_RESULT_BYTES:
-            tname = str(msg.get("name") or (grp.tool_names[0] if grp.tool_names else ""))
-            folded = build_l1_folded_content(content, tname)
-            if folded != content:
-                msg["content"] = folded
-                changed = True
-    return changed
-
-
-def _fold_group_l3(messages: list[dict], grp: _ToolGroup) -> bool:
-    changed = False
+    delta = 0
     for ti in grp.tool_msg_indices:
         msg = messages[ti]
         content = msg.get("content")
         if isinstance(content, str):
-            tname = str(msg.get("name") or (grp.tool_names[0] if grp.tool_names else ""))
-            compacted = build_l3_compact_marker(content, tname)
-            if compacted != content and utf8_len(compacted) < utf8_len(content):
-                msg["content"] = compacted
-                changed = True
+            orig_b = utf8_len(content)
+            if orig_b > L1_TRIGGER_RESULT_BYTES:
+                tname = str(msg.get("name") or (grp.tool_names[0] if grp.tool_names else ""))
+                folded = build_l1_folded_content(content, tname)
+                if folded != content:
+                    if copy_on_write:
+                        msg = dict(msg)
+                        messages[ti] = msg
+                    msg["content"] = folded
+                    delta += utf8_len(folded) - orig_b
+                    changed = True
+    return changed, delta
+
+
+def _fold_group_l1(messages: list[dict], grp: _ToolGroup) -> bool:
+    changed, _ = _fold_group_l1_delta(messages, grp, copy_on_write=False)
     return changed
 
 
-def apply_layered_budget(payload: dict[str, Any], config: BudgetConfig) -> BudgetResult:
+def _fold_group_l3_delta(
+    messages: list[dict],
+    grp: _ToolGroup,
+    *,
+    copy_on_write: bool = False,
+) -> tuple[bool, int]:
+    changed = False
+    delta = 0
+    for ti in grp.tool_msg_indices:
+        msg = messages[ti]
+        content = msg.get("content")
+        if isinstance(content, str):
+            orig_b = utf8_len(content)
+            tname = str(msg.get("name") or (grp.tool_names[0] if grp.tool_names else ""))
+            compacted = build_l3_compact_marker(content, tname)
+            if compacted != content:
+                new_b = utf8_len(compacted)
+                if new_b < orig_b:
+                    if copy_on_write:
+                        msg = dict(msg)
+                        messages[ti] = msg
+                    msg["content"] = compacted
+                    delta += new_b - orig_b
+                    changed = True
+    return changed, delta
+
+
+def _fold_group_l3(messages: list[dict], grp: _ToolGroup) -> bool:
+    changed, _ = _fold_group_l3_delta(messages, grp, copy_on_write=False)
+    return changed
+
+
+def apply_layered_budget(
+    payload: dict[str, Any],
+    config: BudgetConfig,
+    *,
+    precomputed_before_p: int | None = None,
+    mutate_in_place: bool = False,
+) -> BudgetResult:
     """Evaluate and (when mode=='apply') apply WO-03 three-layer progressive context budget.
 
     Guarantees:
-      - Original `payload` is NEVER mutated.
-      - Under `budget_mode == 'off'`, returns untouched deep copy.
-      - Under `budget_mode == 'shadow'`, computes full folding metrics on a trial copy while
-        returning an untouched copy in `outbound_payload`.
-      - Under `budget_mode == 'apply'`, returns the folded outbound copy.
+      - Original `payload` is NEVER mutated when `mutate_in_place=False` (default).
+      - Under `budget_mode == 'off'`, returns untouched copy.
+      - Under `budget_mode == 'shadow'`, computes full folding metrics without mutating
+        the caller's payload, returning an untouched copy in `outbound_payload`.
+      - Under `budget_mode == 'apply'`, returns the folded outbound payload.
     """
     mode = (config.budget_mode or "off").strip().lower()
     overflow_mode = (config.overflow_mode or "window").strip().lower()
-    orig_copy = copy.deepcopy(payload)
-    before_p = estimate_outbound_prompt_bytes(orig_copy)
+    before_p = precomputed_before_p if precomputed_before_p is not None else estimate_outbound_prompt_bytes(payload)
     r_bytes = config.effective_r
     s_bytes = config.effective_s
     c_read = config.effective_c_read
 
     if mode == "off":
+        outbound_off = payload if mutate_in_place else copy.deepcopy(payload)
         return BudgetResult(
-            outbound_payload=orig_copy,
+            outbound_payload=outbound_off,
             changed=False,
             budget_mode="off",
             overflow_mode=overflow_mode,
@@ -768,11 +846,11 @@ def apply_layered_budget(payload: dict[str, Any], config: BudgetConfig) -> Budge
             reject_with_400=False,
         )
 
-    working = copy.deepcopy(payload)
-    messages = working.get("messages")
-    if not isinstance(messages, list) or not messages:
+    orig_messages = payload.get("messages")
+    if not isinstance(orig_messages, list) or not orig_messages:
+        outbound_empty = payload if (mutate_in_place and mode == "apply") else copy.deepcopy(payload)
         return BudgetResult(
-            outbound_payload=orig_copy,
+            outbound_payload=outbound_empty,
             changed=False,
             budget_mode=mode,
             overflow_mode=overflow_mode,
@@ -790,10 +868,21 @@ def apply_layered_budget(payload: dict[str, Any], config: BudgetConfig) -> Budge
             reject_with_400=False,
         )
 
+    use_cow = not (mutate_in_place and mode == "apply")
+    if use_cow:
+        working = dict(payload)
+        messages = list(orig_messages)
+        working["messages"] = messages
+    else:
+        working = payload
+        messages = orig_messages
+
     tool_specs = _index_tool_specs(working.get("tools"))
     groups, user_indices, _ = _analyze_tool_groups(messages, tool_specs=tool_specs)
     total_turns = len(user_indices)
-    min_protected_b = _compute_min_protected_bytes(working, groups, config)
+    min_protected_b = _compute_min_protected_bytes(
+        working, groups, config, base_bytes=before_p, user_indices=user_indices
+    )
 
     cur_p = before_p
     l1_folded = 0
@@ -812,10 +901,11 @@ def apply_layered_budget(payload: dict[str, Any], config: BudgetConfig) -> Budge
                 continue
             if grp.user_turn_idx >= l1_turn_cut or grp.group_idx >= l1_group_cut:
                 continue
-            if _fold_group_l1(messages, grp):
+            grp_changed, delta = _fold_group_l1_delta(messages, grp, copy_on_write=use_cow)
+            if grp_changed:
                 l1_folded += 1
                 changed = True
-                cur_p = estimate_outbound_prompt_bytes(working)
+                cur_p += delta
 
     cur_u = cur_p + r_bytes
 
@@ -837,10 +927,11 @@ def apply_layered_budget(payload: dict[str, Any], config: BudgetConfig) -> Budge
                     continue
                 if grp.user_turn_idx >= l3_turn_cut or grp.group_idx >= l3_group_cut:
                     continue
-                if _fold_group_l1(messages, grp):
+                grp_changed, delta = _fold_group_l1_delta(messages, grp, copy_on_write=use_cow)
+                if grp_changed:
                     l1_folded += 1
                     changed = True
-                    cur_p = estimate_outbound_prompt_bytes(working)
+                    cur_p += delta
                     cur_u = cur_p + r_bytes
 
             # Second pass in L3 window: compact oldest eligible read-only groups to <=256 B reread marker
@@ -851,10 +942,11 @@ def apply_layered_budget(payload: dict[str, Any], config: BudgetConfig) -> Budge
                     continue
                 if grp.user_turn_idx >= l3_turn_cut or grp.group_idx >= l3_group_cut:
                     continue
-                if _fold_group_l3(messages, grp):
+                grp_changed, delta = _fold_group_l3_delta(messages, grp, copy_on_write=use_cow)
+                if grp_changed:
                     l3_folded += 1
                     changed = True
-                    cur_p = estimate_outbound_prompt_bytes(working)
+                    cur_p += delta
                     cur_u = cur_p + r_bytes
 
         if cur_u <= INLINE_WALL_BYTES:
@@ -883,7 +975,10 @@ def apply_layered_budget(payload: dict[str, Any], config: BudgetConfig) -> Budge
         }
 
     saved = max(0, before_p - cur_p)
-    outbound = working if mode == "apply" else orig_copy
+    if mode == "apply":
+        outbound = working
+    else:
+        outbound = payload if mutate_in_place else copy.deepcopy(payload)
     return BudgetResult(
         outbound_payload=outbound,
         changed=changed if mode == "apply" else False,
@@ -913,24 +1008,15 @@ def apply_hard_ceiling_guard(
     max_prompt_bytes: int,
     budget_mode: str = "apply",
     enable_overflow_400: bool = False,
+    precomputed_cur_p: int | None = None,
+    mutate_in_place: bool = False,
 ) -> tuple[dict[str, Any], bool, dict[str, Any], dict[str, Any] | None]:
-    """Final hard-ceiling guard (e.g. 3.8 MB) reusing the EXACT same hard-protected set.
-
-    Invariants (v2.1 P0-2):
-      - NEVER deletes any role=='user' message, system instruction, first-turn goal, write/error/diff,
-        current turn, attachment, or breaks tool_call_id pairs in ANY mode (off / shadow / apply).
-      - Under off / shadow: strictly zero mutations to outbound messages; only reports telemetry if over ceiling.
-      - Under apply: folds only eligible non-hard-protected read-only tool groups (L3 marker).
-        If the hard-protected floor itself still exceeds `max_prompt_bytes`:
-          * When enable_overflow_400=True -> returns 400 context_length_exceeded with deficit & /compact hint.
-          * When enable_overflow_400=False -> preserves ALL protected messages intact and records explicit
-            overflow_detected=True, protected_floor_exceeded=True, hard_ceiling_exceeded=True, overflow_deficit_B.
-    """
+    """Final hard-ceiling guard (e.g. 3.8 MB) reusing the EXACT same hard-protected set."""
     mode = (budget_mode or "off").strip().lower()
     if max_prompt_bytes <= 0:
         return payload, False, {}, None
 
-    cur_p = estimate_outbound_prompt_bytes(payload)
+    cur_p = precomputed_cur_p if precomputed_cur_p is not None else estimate_outbound_prompt_bytes(payload)
     if cur_p <= max_prompt_bytes:
         return payload, False, {}, None
 
@@ -945,8 +1031,17 @@ def apply_hard_ceiling_guard(
         }
         return payload, False, telem, None
 
-    working = copy.deepcopy(payload)
-    messages = working.get("messages")
+    orig_messages = payload.get("messages")
+    use_cow = not mutate_in_place
+    if use_cow:
+        working = dict(payload)
+        messages = list(orig_messages) if isinstance(orig_messages, list) else orig_messages
+        if isinstance(messages, list):
+            working["messages"] = messages
+    else:
+        working = payload
+        messages = orig_messages
+
     changed = False
     if isinstance(messages, list) and messages:
         tool_specs = _index_tool_specs(working.get("tools"))
@@ -956,9 +1051,10 @@ def apply_hard_ceiling_guard(
                 break
             if grp.hard_protected:
                 continue
-            if _fold_group_l3(messages, grp):
+            grp_changed, delta = _fold_group_l3_delta(messages, grp, copy_on_write=use_cow)
+            if grp_changed:
                 changed = True
-                cur_p = estimate_outbound_prompt_bytes(working)
+                cur_p += delta
 
     still_over = cur_p > max_prompt_bytes
     deficit = max(0, cur_p - max_prompt_bytes) if still_over else 0

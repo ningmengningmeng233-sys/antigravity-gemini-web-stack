@@ -377,6 +377,15 @@ def _non_empty_content(delta: Any) -> bool:
     return isinstance(delta, dict) and isinstance(delta.get("content"), str) and len(delta["content"]) > 0
 
 
+def _non_empty_output(delta: Any) -> bool:
+    if _non_empty_content(delta):
+        return True
+    if isinstance(delta, dict):
+        tcs = delta.get("tool_calls")
+        return isinstance(tcs, list) and len(tcs) > 0
+    return False
+
+
 def _pushed_reasoning_keys(chunk: dict[str, Any]) -> set[str]:
     keys: set[str] = set()
     choices = chunk.get("choices")
@@ -417,7 +426,7 @@ def _reasoning_lead(
         if not isinstance(choice, dict):
             continue
         delta = choice.get("delta")
-        if not _non_empty_content(delta):
+        if not _non_empty_output(delta):
             continue
         idx = choice.get("index", 0)
         if idx is None:
@@ -665,8 +674,8 @@ class LateReasoningScrubber:
         if late and any(field in delta for field in REASONING_FIELDS):
             next_delta = {k: v for k, v in delta.items() if k not in REASONING_FIELDS}
         # Answer phase starts AFTER keeping/dropping reasoning in this chunk so pre-answer
-        # reasoning sharing the first answer chunk stays intact.
-        if _non_empty_content(next_delta):
+        # reasoning sharing the first answer/tool chunk stays intact.
+        if _non_empty_output(next_delta):
             self._started.add(idx)
         if next_delta is delta:
             return choice

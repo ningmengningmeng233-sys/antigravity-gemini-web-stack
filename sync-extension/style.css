@@ -1,6 +1,6 @@
 :root { color-scheme: light dark; font: 14px/1.5 system-ui, sans-serif; }
 body.options { max-width: 640px; margin: 24px auto; padding: 0 16px; }
-body.popup { width: 320px; margin: 12px; }
+body.popup { width: 340px; margin: 12px; }
 h1 { font-size: 20px; margin: 0 0 8px; }
 h2 { font-size: 16px; margin: 20px 0 4px; }
 label { display: block; margin: 12px 0; }
@@ -17,3 +17,7 @@ button.primary { font-weight: 600; }
 ul { padding-left: 18px; margin: 8px 0; }
 li.ok { color: #1e8449; }
 li.fail { color: #c0392b; }
+.item-hint { margin-top: 4px; display: flex; flex-direction: column; gap: 4px; align-items: flex-start; font-size: 12px; }
+.refresh-link { padding: 3px 8px; font-size: 12px; }
+.quick-links { margin-top: 8px; }
+.quick-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 4px; }

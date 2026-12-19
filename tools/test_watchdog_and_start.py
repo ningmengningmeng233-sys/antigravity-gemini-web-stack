@@ -281,6 +281,9 @@ def test_start_all_concurrent_double_click_serializes_cleanly(tmp_path, monkeypa
 
 
 def test_vbs_launcher_has_no_unlocked_delete_race():
-    vbs = (TOOLS_DIR.parent / "launch-lab.vbs").read_text(encoding="ascii")
+    vbs_path = TOOLS_DIR.parent / "launch-lab.vbs"
+    if not vbs_path.exists():
+        vbs_path = TOOLS_DIR.parent / "启动反重力Lab.vbs"
+    vbs = vbs_path.read_text(encoding="ascii")
     assert "DeleteFile statusFile" not in vbs
     assert "On Error Resume Next" in vbs

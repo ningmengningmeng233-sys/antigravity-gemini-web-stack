@@ -20,8 +20,9 @@ func TestMain(m *testing.M) {
 		panic(err)
 	}
 	cfg.DBPath = filepath.Join(dir, "test.db")
-	// markDowngraded 会异步查用量，测试里不能真去打 Google。
+	// markDowngraded / dynamicSlotMatches 会查上游接口，测试里默认替换为无网络空桩。
 	quotaResetFn = func(int64) (time.Time, bool) { return time.Time{}, false }
+	fetchModelCatalogFn = func(int64) (map[string][]string, bool) { return nil, false }
 	code := m.Run()
 	_ = os.RemoveAll(dir)
 	os.Exit(code)

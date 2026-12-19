@@ -507,7 +507,7 @@ func poolHasCookie(cookie string) bool {
 	return false
 }
 
-// pickMu 把「SELECT 最久未用的号 + UPDATE 标记它刚用过」串成原子操作。
+// pickMu 把「SELECT 候选健康号 + 按 least-in-flight 均衡挑号 + UPDATE 标记它刚用过」串成原子操作。
 // 不加锁时两个并发请求会 SELECT 到同一个"最久未用"的号、各自 UPDATE，于是同一瞬间
 // 双双用它，轮转形同虚设（CLAUDE.md 记的已知缺陷）。本进程内一把锁就够——限流器、
 // 轮转调度、代理池都是进程内状态，这个反代天生单实例，不存在跨进程并发挑号；也就
@@ -515,7 +515,53 @@ func poolHasCookie(cookie string) bool {
 // 全是方言分支）。挑号只是一次极快的 SELECT+UPDATE，串行化的争用可忽略。
 var pickMu sync.Mutex
 
-// pickCookieAccount 从池里挑一个 enabled 账号，按 last_used_at 最久优先，
+type accountUseStamp struct {
+	sec int64
+	seq uint64
+}
+
+var (
+	inFlightMu    sync.RWMutex
+	accountFlight = map[int64]int{}
+	accountStamp  = map[int64]accountUseStamp{}
+	accountSeqGen uint64
+)
+
+// accountInFlight 返回指定账号当前的并发在途请求数。
+func accountInFlight(id int64) int {
+	if id <= 0 {
+		return 0
+	}
+	inFlightMu.RLock()
+	n := accountFlight[id]
+	inFlightMu.RUnlock()
+	return n
+}
+
+// acquireAccountInFlight 为指定账号（如 PinAccountID 或续接会话）原子递增在途计数，
+// 返回幂等的 release 函数（sync.Once 保护，配合 defer 确保零泄漏且绝不重复扣减）。
+func acquireAccountInFlight(id int64) func() {
+	if id <= 0 {
+		return func() {}
+	}
+	inFlightMu.Lock()
+	accountFlight[id]++
+	inFlightMu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			inFlightMu.Lock()
+			if cur := accountFlight[id] - 1; cur > 0 {
+				accountFlight[id] = cur
+			} else {
+				delete(accountFlight, id)
+			}
+			inFlightMu.Unlock()
+		})
+	}
+}
+
+// pickCookieAccount 从池里挑一个 enabled 账号，优先健康且 inFlight 最少，平手按 last_used_at 最久优先，
 // 挑中后立刻把 last_used_at 记为现在（下次轮到别人）。池空返回 (nil,false)。
 func pickCookieAccount() (*CookieAccount, bool) {
 	return pickCookieAccountExcept(nil)
@@ -532,40 +578,112 @@ func pickCookieAccountExcept(skip map[int64]bool) (*CookieAccount, bool) {
 
 // pickCookieAccountWhere 同 pickCookieAccountExcept，另加一道 accept（nil = 都收）：
 // 不收的号跳过，**也不记成刚用过**。
-//
-// 先判断再记：之前严格绑定下是先挑（挑中就把 last_used_at 记成现在）、再看它是不是绑在
-// 别的出口上，不收的号也被记成刚用过。一个请求里撞上坏出口的号和被跳过的号记成同一秒，
-// 同一秒按 id 排，下个请求又挑回撞坏出口的那个号——#132 里同一个号连撞 10 次就是这样。
+func pickCookieAccountWhere(skip map[int64]bool, accept func(*CookieAccount) bool) (*CookieAccount, bool) {
+	a, _, ok := pickAndAcquireCookieAccountWhere(skip, accept, false)
+	return a, ok
+}
+
+// acquireCookieAccountExcept 原子挑号并递增该账号的 inFlight 在途计数，调用方必须 defer 调用返回的 release 函数。
+func acquireCookieAccountExcept(skip map[int64]bool) (*CookieAccount, func(), bool) {
+	return pickAndAcquireCookieAccountWhere(skip, nil, true)
+}
+
+// acquireCookieAccountWhere 同 acquireCookieAccountExcept，带自定义 accept 过滤。
+func acquireCookieAccountWhere(skip map[int64]bool, accept func(*CookieAccount) bool) (*CookieAccount, func(), bool) {
+	return pickAndAcquireCookieAccountWhere(skip, accept, true)
+}
+
+// pickAndAcquireCookieAccountWhere 在 pickMu 锁内原子完成：
+//  1. 筛选 enabled 且不在 skip 中的候选账号；
+//  2. 按 fail_count ASC（健康优先）→ inFlight ASC（least-in-flight 并发均衡）→ last_used_at ASC → 同秒轮转序 → id ASC 排序；
+//  3. 依次校验 accept（不收的号不更新 last_used_at，也不占用 inFlight）；
+//  4. 标记选中账号 last_used_at，并在 acquire=true 时同锁内原子递增 inFlight 返回幂等 release 函数。
 //
 // accept 在 pickMu 里跑，里面别做慢操作，也别再调挑号函数（会死锁）。
-func pickCookieAccountWhere(skip map[int64]bool, accept func(*CookieAccount) bool) (*CookieAccount, bool) {
+func pickAndAcquireCookieAccountWhere(skip map[int64]bool, accept func(*CookieAccount) bool, acquire bool) (*CookieAccount, func(), bool) {
 	pickMu.Lock()
 	defer pickMu.Unlock()
-	// 健康的排前面，同样健康的按最久未用轮转。
-	//
-	// 不这么排的话坏号会跟好号平起平坐地轮到，而挑到坏号时它没有绑定的出口，
-	// 出口就按"无偏好"选了；等换号换到好号，出口已经定死 —— 于是好号的出口
-	// 粘性被坏号带偏。实测 1 好 2 坏时出口在两个代理间对半分。
+
 	rows, err := getDB().Query(
 		`SELECT id, label, cookie, status, note, created_at, last_used_at, last_ok_at, last_error, fail_count, proxy_id, authuser
 		 FROM accounts WHERE status='enabled' ORDER BY fail_count ASC, last_used_at ASC, id ASC`)
 	if err != nil {
-		return nil, false
+		return nil, func() {}, false
 	}
-	defer rows.Close()
+	var candidates []CookieAccount
 	for rows.Next() {
 		var a CookieAccount
 		if err := rows.Scan(&a.ID, &a.Label, &a.Cookie, &a.Status, &a.Note,
 			&a.CreatedAt, &a.LastUsedAt, &a.LastOkAt, &a.LastError, &a.FailCount, &a.ProxyID, &a.AuthUser); err != nil {
 			continue
 		}
-		if skip[a.ID] || (accept != nil && !accept(&a)) {
+		if skip[a.ID] {
 			continue
 		}
-		_, _ = getDB().Exec(`UPDATE accounts SET last_used_at=? WHERE id=?`, time.Now().Unix(), a.ID)
-		return &a, true
+		candidates = append(candidates, a)
 	}
-	return nil, false
+	_ = rows.Close()
+	if len(candidates) == 0 {
+		return nil, func() {}, false
+	}
+
+	type candMeta struct {
+		acct     CookieAccount
+		inflight int
+		seq      uint64
+	}
+	metas := make([]candMeta, len(candidates))
+	inFlightMu.RLock()
+	for i, a := range candidates {
+		var seq uint64
+		if a.LastUsedAt > 0 {
+			if st, ok := accountStamp[a.ID]; ok && st.sec == a.LastUsedAt {
+				seq = st.seq
+			}
+		}
+		metas[i] = candMeta{
+			acct:     a,
+			inflight: accountFlight[a.ID],
+			seq:      seq,
+		}
+	}
+	inFlightMu.RUnlock()
+
+	sort.SliceStable(metas, func(i, j int) bool {
+		ai, aj := metas[i], metas[j]
+		if ai.acct.FailCount != aj.acct.FailCount {
+			return ai.acct.FailCount < aj.acct.FailCount
+		}
+		if ai.inflight != aj.inflight {
+			return ai.inflight < aj.inflight
+		}
+		if ai.acct.LastUsedAt != aj.acct.LastUsedAt {
+			return ai.acct.LastUsedAt < aj.acct.LastUsedAt
+		}
+		if ai.seq != aj.seq {
+			return ai.seq < aj.seq
+		}
+		return ai.acct.ID < aj.acct.ID
+	})
+
+	for i := range metas {
+		a := metas[i].acct
+		if accept != nil && !accept(&a) {
+			continue
+		}
+		now := time.Now().Unix()
+		_, _ = getDB().Exec(`UPDATE accounts SET last_used_at=? WHERE id=?`, now, a.ID)
+		inFlightMu.Lock()
+		accountSeqGen++
+		accountStamp[a.ID] = accountUseStamp{sec: now, seq: accountSeqGen}
+		inFlightMu.Unlock()
+		rel := func() {}
+		if acquire {
+			rel = acquireAccountInFlight(a.ID)
+		}
+		return &a, rel, true
+	}
+	return nil, func() {}, false
 }
 
 // markCookieByStatus 按上游返回回写 cookie 健康度。
@@ -912,7 +1030,7 @@ func updateAccountCookie(id int64, cookie string) {
 
 // markXSRFFailure 记一次取 XSRF（抓 /app）失败：是 cookie 的错才累加失败计数，
 // 断网、出口被拦不记（见 xsrfErrBlamesCookie）；跳登录页但会话刚证明过还活着的
-// 也不记（见 loginRedirectWhileAlive）。
+// 或当前账号仍有未被拒绝的有效 XSRF token 的，也不记失败（避免偶发空闲 302 误停用账号而断掉 1PSIDTS 轮转）。
 func markXSRFFailure(id int64, err error) {
 	var shared *sharedXSRFError
 	if errors.As(err, &shared) {
@@ -922,6 +1040,12 @@ func markXSRFFailure(id int64, err error) {
 		logf("[cookie] 账号 #%d 抓 /app 跳到登录页，但 %s 内哨兵刚换发过 1PSIDTS，会话还活着，不计失败",
 			id, sessionAliveWindow)
 		return
+	}
+	if loginRedirectErr(err) {
+		if a := accountByID(id); a != nil && xsrfTokenUsable(a.Cookie, a.AuthUser) {
+			logf("[cookie] 账号 #%d 抓 /app 跳到登录页，但已有未被拒绝的有效 XSRF token，不计失败并保持 1PSIDTS 轮转", id)
+			return
+		}
 	}
 	if xsrfErrBlamesCookie(err) {
 		markAccountResult(id, false, err.Error())

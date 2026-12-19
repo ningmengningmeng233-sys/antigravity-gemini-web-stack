@@ -363,6 +363,9 @@ func getUploadTokens(cookie string, authuser int, proxyURL string) (pushID, pctx
 		return fetchPageTokensFn(cookie, authuser, proxyURL)
 	})
 	if err != nil {
+		if kept, ok := retainXSRF(key, err); ok && kept.pushID != "" {
+			return kept.pushID, kept.pctx, nil
+		}
 		return "", "", err
 	}
 	if e.pushID == "" {

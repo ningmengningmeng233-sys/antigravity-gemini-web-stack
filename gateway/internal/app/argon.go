@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -89,13 +90,46 @@ func argonIdentityInLine(line string, names []string) (found bool, err error) {
 			if !validHex || !ok {
 				continue
 			}
-			if (id != hexArgon4 && id != hexFlashLite) || !slices.Contains(names, name) {
+			if (id != hexArgon4 && id != hexFlashLite) || (!slices.Contains(names, name) && !argonDynamicNameMatches(name, names)) {
 				return false, &argonIdentityError{name: name, id: id}
 			}
 			found = true
 		}
 	}
 	return found, nil
+}
+
+// argonDynamicNameMatches 在保持思考档位边界的前提下，支持 Carbon/Argon 4.x 小版本号升级及 otAQ7b 同槽位动态改名。
+func argonDynamicNameMatches(reported string, allowedStatic []string) bool {
+	trimmed := strings.TrimSpace(reported)
+	if trimmed == "" {
+		return false
+	}
+	// 1. 4.x 小版本号演进（如 "4.1 Carbon High" -> 归一化成 "4 Carbon High" 再对照当前档位允许列表，保住思考档校验）
+	norm := trimmed
+	hasGemini := false
+	if rest, ok := strings.CutPrefix(norm, "Gemini "); ok {
+		hasGemini = true
+		norm = rest
+	}
+	if leadingGen4VerRe.MatchString(norm) {
+		norm = "4 " + leadingGen4VerRe.ReplaceAllString(norm, "")
+		if hasGemini {
+			norm = "Gemini " + norm
+		}
+		if slices.Contains(allowedStatic, norm) {
+			return true
+		}
+	}
+	// 2. otAQ7b 权威目录确认 hexArgon4 槽位原地改用了全新代号：核对思考档后缀与动态槽位名
+	low := strings.ToLower(trimmed)
+	if strings.HasSuffix(low, " high") && !slices.Contains(allowedStatic, "Carbon High") {
+		return false
+	}
+	if strings.HasSuffix(low, " medium") && !slices.Contains(allowedStatic, "Carbon Medium") {
+		return false
+	}
+	return dynamicSlotMatches(hexArgon4, trimmed, 0)
 }
 
 var errArgonIdentityMissing = fmt.Errorf("Argon identity missing in upstream response; refusing unverified model")
@@ -123,11 +157,50 @@ func absorbArgonIdentity(err error, mc ModelConfig, accountID int64, strict bool
 	return err, false
 }
 
-// noteProxyAttempt 把一次生成失败记进代理健康度。身份错误、出错话术，以及单轮路径上的
+// errBlamesAccountOrModel 判断错误是否属于账号身份/权限/模型降级/提示词超长/客户端取消，
+// 这类错误说明代理隧道本身已经正常通信（或请求本身取消），绝不能计入代理 fail_count 触发熔断。
+func errBlamesAccountOrModel(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, errUpstreamFailureReply) ||
+		errors.Is(err, errArgonIdentityMissing) ||
+		errors.Is(err, errAccountNoGemini) ||
+		errors.Is(err, context.Canceled) {
+		return true
+	}
+	var aie *argonIdentityError
+	if errors.As(err, &aie) {
+		return true
+	}
+	var mde *ModelDowngradedError
+	if errors.As(err, &mde) {
+		return true
+	}
+	var ptl *PromptTooLongError
+	return errors.As(err, &ptl)
+}
+
+// httpStatusBlamesProxy 判断 StreamGenerate 返回的非 200 HTTP 状态码是否应归咎于代理出口。
+// 账号身份/鉴权/权限/配额限流/请求错误（400/401/403/429，且非 Google /sorry 人机封禁）说明代理已成功转发业务响应，
+// 绝不连坐把健康代理记 fail_count++ 导致熔断。
+func httpStatusBlamesProxy(statusCode int, raw []byte) bool {
+	if strings.Contains(strings.ToLower(string(raw)), "google.com/sorry") {
+		return true
+	}
+	switch statusCode {
+	case 400, 401, 403, 429:
+		return false
+	default:
+		return true
+	}
+}
+
+// noteProxyAttempt 把一次生成失败记进代理健康度。身份/降级/账号权限错误、出错话术，以及单轮路径上的
 // 空闲超时都不记。ignoreIdle 对应 streamGenerateOnce：首字节已经到达，空闲是上游卡住，
 // 不是出口故障。streamGenerateConv 保持原判据（ignoreIdle 为假），真实的连接错误仍记。
 func noteProxyAttempt(id int64, pickedOK, identityStop bool, err error, ignoreIdle bool) {
-	if identityStop || !pickedOK || err == nil || errors.Is(err, errUpstreamFailureReply) {
+	if identityStop || !pickedOK || err == nil || errBlamesAccountOrModel(err) {
 		return
 	}
 	if ignoreIdle && errors.Is(err, errIdleTimeout) {

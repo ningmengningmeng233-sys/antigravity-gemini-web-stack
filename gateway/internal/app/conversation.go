@@ -494,39 +494,9 @@ func streamGenerateConv(ctx context.Context, prompt string, mc ModelConfig, conv
 		"%s/_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate?bl=%s&hl=en&_reqid=%d&rt=c",
 		geminiBase(conv.authuser), currentBL(proxyURL), reqid)
 
-	tracker := &deltaTracker{}
-	rtracker := &deltaTracker{}
 	strictCheck := strictLineCheck(mc, func() int64 { return conv.accountID })
-	var lineCB func(string) error
-	if onDelta != nil || onReasoning != nil || strictCheck != nil {
-		lineCB = func(line string) error {
-			if strictCheck != nil {
-				if err := strictCheck(line); err != nil {
-					return err
-				}
-			}
-			// 出错话术在吐给客户端之前拦下，中断读取走重试（见 gemini.go 同一处）。
-			if failureReplyInLine(line) {
-				return errUpstreamFailureReply
-			}
-			if onReasoning != nil {
-				if r := reasoningInLine(line); r != "" {
-					if d := rtracker.Push(r); d != "" {
-						onReasoning(d)
-					}
-				}
-			}
-			if onDelta == nil {
-				return nil
-			}
-			for _, t := range renderedTextsInLine(line, false) {
-				if d := tracker.Push(t); d != "" {
-					onDelta(d)
-				}
-			}
-			return nil
-		}
-	}
+	lh := newLineHandler(onDelta, onReasoning, nil, strictCheck)
+	tracker, rtracker := lh.tracker, lh.rtracker
 
 	t0 := time.Now()
 	var lastErr error
@@ -534,7 +504,8 @@ func streamGenerateConv(ctx context.Context, prompt string, mc ModelConfig, conv
 		if cerr := ctx.Err(); cerr != nil {
 			return &StreamResult{ProxyID: p.ID, ProxyName: p.Name, AccountID: conv.accountID}, cerr
 		}
-		statusCode, raw, ttfb, setCookie, err := geminiRoundTrip(ctx, endpoint, body, geminiHeaders, proxyURL, lineCB, nil)
+		lh.resetAttempt()
+		statusCode, raw, ttfb, setCookie, err := geminiRoundTrip(ctx, endpoint, body, geminiHeaders, proxyURL, lh.cb, nil)
 		if len(setCookie) > 0 && conv.cookie != "" {
 			if merged := mergeSetCookie(conv.cookie, setCookie); merged != conv.cookie {
 				conv.cookie = merged
@@ -559,6 +530,11 @@ func streamGenerateConv(ctx context.Context, prompt string, mc ModelConfig, conv
 				UpstreamModel: reported, TotalMs: time.Since(t0).Milliseconds(),
 				Emitted: tracker.emitted, EmittedReasoning: rtracker.emitted}, err
 		}
+		if err == nil && statusCode == 200 && hasBardError(string(raw), 1061) {
+			logf("[conv] 账号 #%d 回 1061（Gemini 对这个号不可用），不重试且不记代理故障", conv.accountID)
+			lastErr = errAccountNoGemini
+			break
+		}
 		if err == nil && statusCode == 200 && upstreamRejectedTooLarge(string(raw), len(prompt)) {
 			logf("[conv] 上游嫌请求太大直接拒了（正文 %d 字节），不重试", len(prompt))
 			lastErr = &PromptTooLongError{Bytes: len(prompt), HasCookie: conv.isLogin, Kind: limitUpstreamRejected}
@@ -575,11 +551,15 @@ func streamGenerateConv(ctx context.Context, prompt string, mc ModelConfig, conv
 			} else {
 				lastErr = fmt.Errorf("upstream HTTP %d: %s", statusCode, truncate(string(raw), 160))
 			}
-			// 出错话术跟出口无关，不记进代理健康度。身份错误已在上面返回。
+			// 出错话术、账号身份/权限/配额 401/403/429 跟出口无关，不记进代理健康度。
 			if err != nil {
 				noteProxyAttempt(p.ID, pickedOK, false, err, false)
-			} else if pickedOK {
+			} else if pickedOK && (statusCode == 200 || httpStatusBlamesProxy(statusCode, raw)) {
 				recordProxyResult(p.ID, false, lastErr.Error())
+			}
+			if err == nil && (statusCode == 401 || statusCode == 403) {
+				markCookieByStatus(conv.accountID, statusCode, lastErr.Error())
+				break
 			}
 			if tracker.emitted != "" || rtracker.emitted != "" {
 				break
@@ -612,6 +592,18 @@ func streamGenerateConv(ctx context.Context, prompt string, mc ModelConfig, conv
 			}
 			continue
 		}
+		if strictCheck != nil {
+			if derr := strictCheck(string(raw)); derr != nil {
+				var mde *ModelDowngradedError
+				if errors.As(derr, &mde) {
+					return &StreamResult{ProxyID: p.ID, ProxyName: p.Name, AccountID: conv.accountID,
+						UpstreamModel: mde.Reported, TotalMs: time.Since(t0).Milliseconds(),
+						Emitted: tracker.emitted, EmittedReasoning: rtracker.emitted}, derr
+				}
+				return &StreamResult{ProxyID: p.ID, ProxyName: p.Name, AccountID: conv.accountID}, derr
+			}
+		}
+		lh.flushPending()
 		// 成功：回填续接状态。
 		cid, rid, rcid, tok26 := parseConvIDs(string(raw))
 		if cid != "" {
@@ -689,6 +681,7 @@ func callGeminiConv(ctx context.Context, messages []map[string]interface{}, mc M
 	var res *StreamResult
 	var err error
 	for try := 0; try < maxCookieTries; try++ {
+		releaseTurnAcct := func() {}
 		if fresh {
 			conv = &convState{}
 			// 有 cookie 池就用登录号（能力更全），否则匿名（首轮就地拿 session cookie）。
@@ -696,7 +689,7 @@ func callGeminiConv(ctx context.Context, messages []map[string]interface{}, mc M
 			// 恒无，所以第二个参数传 false）。必须在调用前短路：挑号会更新
 			// last_used_at，调了不用等于白占一轮。
 			if !anonFirstEligible(mc, false) || tokensExceed(prompt, freeContextTokens) {
-				a, _, perr := pickAccountForModel(mc, skipFreeAccountsFor(prompt, exclude))
+				a, rel, _, perr := acquireAccountForModel(mc, skipFreeAccountsFor(prompt, exclude))
 				if perr != nil {
 					// 换号时已经没号可挑：上一个号是取不到 XSRF，就报它，别说成降级
 					var unusable *convAccountUnusableError
@@ -716,6 +709,7 @@ func callGeminiConv(ctx context.Context, messages []map[string]interface{}, mc M
 					}
 					return "", nil, &StreamResult{}, perr
 				}
+				releaseTurnAcct = rel
 				if a != nil {
 					conv.cookie = a.Cookie
 					conv.sapisid = extractSAPISID(a.Cookie)
@@ -725,8 +719,13 @@ func callGeminiConv(ctx context.Context, messages []map[string]interface{}, mc M
 					conv.proxyID = a.ProxyID
 				}
 			}
+		} else if conv.isLogin && conv.accountID > 0 {
+			releaseTurnAcct = acquireAccountInFlight(conv.accountID)
 		}
-		res, err = runConversationTurn(ctx, prompt, mc, conv, onDelta, onReasoning)
+		func() {
+			defer releaseTurnAcct()
+			res, err = runConversationTurn(ctx, prompt, mc, conv, onDelta, onReasoning)
+		}()
 		// 新会话的号取不到 XSRF（convXSRF 里已记过失败）：排除它，换下一个号。
 		var unusable *convAccountUnusableError
 		if fresh && errors.As(err, &unusable) && unusable.AccountID > 0 {
@@ -763,7 +762,16 @@ func callGeminiConv(ctx context.Context, messages []map[string]interface{}, mc M
 				"Output ONLY a single valid ```tool_call``` JSON block with properly escaped strings, and no other text.",
 			dropped,
 		)
-		if retryRes, retryErr := runConversationTurn(ctx, repairPrompt, mc, conv, nil, nil); retryErr == nil {
+		var retryRes *StreamResult
+		var retryErr error
+		func() {
+			if conv.isLogin && conv.accountID > 0 {
+				rel := acquireAccountInFlight(conv.accountID)
+				defer rel()
+			}
+			retryRes, retryErr = runConversationTurn(ctx, repairPrompt, mc, conv, nil, nil)
+		}()
+		if retryErr == nil {
 			retryText := extractResponseText(retryRes.Raw)
 			retryText, retryCalls, retryDiags := parseToolCallsDiag(retryText)
 			if len(retryRes.Artifacts) > 0 {

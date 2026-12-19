@@ -175,21 +175,21 @@ def _proxy_needs_reset(item: dict) -> bool:
 @dataclass
 class WatchdogConfig:
     root: Path = ROOT
-    interface_url: str = "http://127.0.0.1:8083/v1/models"
-    relay_url: str = "http://127.0.0.1:8084/_relay/health"
-    admin_base: str = "http://127.0.0.1:8083"
+    interface_url: str = f"http://{_RC.DEFAULT_GATEWAY_HOST}:{_RC.DEFAULT_GATEWAY_PORT}/v1/models"
+    relay_url: str = f"http://{_RC.DEFAULT_RELAY_HOST}:{_RC.DEFAULT_RELAY_PORT}/_relay/health"
+    admin_base: str = f"http://{_RC.DEFAULT_GATEWAY_HOST}:{_RC.DEFAULT_GATEWAY_PORT}"
     proxy_host: str = "127.0.0.1"
     proxy_port: int = 7897
-    proxy_url: str = "http://127.0.0.1:7897"
+    proxy_url: str = _RC.DEFAULT_PROXY_FALLBACK
     proxy_enabled: bool = True
-    gateway_host: str = "127.0.0.1"
-    gateway_port: int = 8083
+    gateway_host: str = _RC.DEFAULT_GATEWAY_HOST
+    gateway_port: int = _RC.DEFAULT_GATEWAY_PORT
     gateway_exe: Path | None = None
     gateway_db_path: Path | None = None
     gateway_config_file: Path | None = None
     gateway_extra_args: tuple[str, ...] = ()
-    relay_host: str = "127.0.0.1"
-    relay_port: int = 8084
+    relay_host: str = _RC.DEFAULT_RELAY_HOST
+    relay_port: int = _RC.DEFAULT_RELAY_PORT
     python_bg: Path | None = None
     config_path: Path | None = None
     mutex_name: str = MUTEX_NAME

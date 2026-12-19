@@ -1,0 +1,376 @@
+"""Route validation, de-identified request feature extraction, and rotating JSONL observability logger.
+
+Pure Python 3.10+ standard library, zero third-party dependencies.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import sys
+import threading
+import time
+import urllib.parse
+from pathlib import Path
+from typing import Any, Callable
+
+_TOOLS_DIR = str(Path(__file__).resolve().parent)
+if _TOOLS_DIR not in sys.path:
+    sys.path.insert(0, _TOOLS_DIR)
+
+from relay_preprocess import (
+    ATTACHMENT_PART_TYPES,
+    _estimate_message_text_bytes,
+    _stringify_tool_content,
+    _utf8_len,
+)
+
+DEFAULT_ALLOWED_ROUTES = (
+    "GET /_relay/health",
+    "GET /v1/models",
+    "POST /v1/chat/completions",
+    "POST /v1/messages",
+    "POST /mcp",
+)
+LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "[::1]"})
+VALID_REASONING_EFFORTS = frozenset({"none", "minimal", "low", "medium", "high", "xhigh"})
+_SAFE_MODEL_RE = re.compile(r"[^a-zA-Z0-9._:/-]")
+_ATTACHMENT_PART_TYPE_SET = frozenset(ATTACHMENT_PART_TYPES)
+
+
+def _sanitize_model_name(raw: object) -> str:
+    if not isinstance(raw, str) or not raw.strip():
+        return ""
+    cleaned = _SAFE_MODEL_RE.sub("", raw.strip())
+    return cleaned[:64]
+
+
+def _normalize_route_path(raw_path: str) -> tuple[str, bool]:
+    """Return `(normalized_path, is_safe)` rejecting absolute URIs, backslashes, control chars, or `..`."""
+    if not raw_path or not raw_path.startswith("/"):
+        return "", False
+    path_only = raw_path.split("?", 1)[0]
+    if "://" in path_only or "\\" in path_only or any(ord(ch) < 32 or ord(ch) == 127 for ch in path_only):
+        return "", False
+    decoded = urllib.parse.unquote(path_only)
+    if "\\" in decoded or any(ord(ch) < 32 or ord(ch) == 127 for ch in decoded):
+        return "", False
+    segments = [seg for seg in decoded.split("/") if seg != ""]
+    if any(seg in (".", "..") for seg in segments):
+        return "", False
+    normalized = "/" + "/".join(segments) if segments else "/"
+    return normalized, True
+
+
+def _is_admin_path(normalized_path: str) -> bool:
+    low = normalized_path.lower()
+    return low == "/admin" or low.startswith("/admin/")
+
+
+def _is_allowed_host_header(host_header: str | None) -> bool:
+    if not host_header:
+        return True
+    raw = host_header.strip().lower()
+    if not raw:
+        return True
+    if raw.startswith("["):
+        end = raw.find("]")
+        if end == -1:
+            return False
+        host_part = raw[: end + 1]
+    else:
+        host_part = raw.split(":", 1)[0]
+    return host_part in LOOPBACK_HOSTS
+
+
+def _parse_allowed_routes(routes: tuple[str, ...]) -> dict[str, set[str]]:
+    mapping: dict[str, set[str]] = {}
+    for entry in routes:
+        parts = str(entry).strip().split(None, 1)
+        if len(parts) != 2:
+            continue
+        method, path = parts[0].upper(), parts[1].strip()
+        norm_path, ok = _normalize_route_path(path)
+        if not ok or _is_admin_path(norm_path):
+            continue
+        mapping.setdefault(norm_path, set()).add(method)
+    return mapping
+
+
+def _classify_tool_choice(payload: dict) -> str:
+    if "tool_choice" not in payload:
+        return "omitted"
+    tc = payload.get("tool_choice")
+    if tc is None:
+        return "null"
+    if isinstance(tc, str):
+        low = tc.strip().lower()
+        if low in ("auto", "none", "required"):
+            return low
+        return "other"
+    if isinstance(tc, dict):
+        return "named"
+    return "other"
+
+
+def _classify_reasoning_effort(payload: dict) -> str:
+    val = None
+    if "reasoning_effort" in payload:
+        val = payload.get("reasoning_effort")
+    elif isinstance(payload.get("reasoning"), dict) and "effort" in payload["reasoning"]:
+        val = payload["reasoning"].get("effort")
+    else:
+        return "omitted"
+    if val is None:
+        return "omitted"
+    if isinstance(val, str):
+        low = val.strip().lower()
+        if low in VALID_REASONING_EFFORTS:
+            return low
+    return "other"
+
+
+def _derive_effective_tier(model: str, reasoning_effort: str) -> str:
+    m = model.lower()
+    if "thinking-medium" in m:
+        return "thinking-medium"
+    if "thinking" in m:
+        if reasoning_effort in ("none", "minimal", "low", "medium", "high", "xhigh"):
+            return f"thinking:{reasoning_effort}"
+        return "thinking"
+    if reasoning_effort in ("low", "medium", "high", "xhigh"):
+        return f"effort:{reasoning_effort}"
+    if m:
+        return "standard"
+    return "unknown"
+
+
+def _empty_sanitized_features(body_b: int = 0) -> dict[str, Any]:
+    return {
+        "model": "",
+        "stream": False,
+        "body_B": body_b,
+        "system_B": 0,
+        "tools_B": 0,
+        "history_B": 0,
+        "old_tool_outputs_B": 0,
+        "prompt_est_B": 0,
+        "last_is_tool": False,
+        "tool_count": 0,
+        "tool_choice_raw": "omitted",
+        "reasoning_effort": "omitted",
+        "effective_tier": "unknown",
+        "attachment_flag": False,
+    }
+
+
+def extract_sanitized_request_features_from_payload(
+    route_path: str,
+    payload: object,
+    *,
+    body_b: int = 0,
+) -> dict[str, Any]:
+    """Extract strictly de-identified numeric/enum telemetry from an already-parsed JSON dict."""
+    feats = _empty_sanitized_features(body_b)
+    if route_path != "/v1/chat/completions" or not isinstance(payload, dict):
+        return feats
+
+    model = _sanitize_model_name(payload.get("model"))
+    reasoning_effort = _classify_reasoning_effort(payload)
+    feats["model"] = model
+    feats["stream"] = bool(payload.get("stream") is True)
+    feats["tool_choice_raw"] = _classify_tool_choice(payload)
+    feats["reasoning_effort"] = reasoning_effort
+    feats["effective_tier"] = _derive_effective_tier(model, reasoning_effort)
+
+    tools = payload.get("tools")
+    tools_b = 0
+    if isinstance(tools, list) and tools:
+        feats["tool_count"] = len(tools)
+        tools_b = _utf8_len(json.dumps(tools, ensure_ascii=False, separators=(",", ":")))
+    feats["tools_B"] = tools_b
+
+    messages = payload.get("messages")
+    if isinstance(messages, list) and messages:
+        # Determine latest turn boundary so old tool outputs are measured separately
+        last_user_idx = -1
+        for idx in range(len(messages) - 1, -1, -1):
+            if isinstance(messages[idx], dict) and messages[idx].get("role") == "user":
+                last_user_idx = idx
+                break
+        # Exclude trailing contiguous tool messages as well
+        trailing_tool_start = len(messages)
+        for idx in range(len(messages) - 1, -1, -1):
+            if isinstance(messages[idx], dict) and messages[idx].get("role") == "tool":
+                trailing_tool_start = idx
+            else:
+                break
+        old_cutoff = min(trailing_tool_start, last_user_idx if last_user_idx >= 0 else trailing_tool_start)
+
+        sys_b = 0
+        hist_b = 0
+        old_tool_b = 0
+        has_attach = False
+        for idx, msg in enumerate(messages):
+            if not isinstance(msg, dict):
+                continue
+            role = msg.get("role")
+            mbytes = _estimate_message_text_bytes(msg)
+            if role in ("system", "developer"):
+                sys_b += mbytes
+            else:
+                hist_b += mbytes
+            content = msg.get("content")
+            if role == "tool" and idx < old_cutoff:
+                if isinstance(content, str):
+                    old_tool_b += _utf8_len(content)
+                elif content is not None:
+                    norm_s = _stringify_tool_content(content) or ""
+                    old_tool_b += _utf8_len(norm_s)
+            if not has_attach and isinstance(content, list):
+                for part in content:
+                    if isinstance(part, dict) and part.get("type") in _ATTACHMENT_PART_TYPE_SET:
+                        has_attach = True
+                        break
+        last_msg = messages[-1] if isinstance(messages[-1], dict) else {}
+        feats["last_is_tool"] = bool(last_msg.get("role") == "tool")
+        feats["system_B"] = sys_b
+        feats["history_B"] = hist_b
+        feats["old_tool_outputs_B"] = old_tool_b
+        feats["prompt_est_B"] = sys_b + hist_b + tools_b
+        feats["attachment_flag"] = has_attach
+    else:
+        feats["prompt_est_B"] = tools_b
+    return feats
+
+
+def extract_sanitized_request_features(route_path: str, body: bytes | None) -> dict[str, Any]:
+    """Extract strictly de-identified numeric/enum telemetry from a request body.
+
+    Never captures prompt text, tool arguments, headers, secrets, or user identifiers.
+    """
+    body_b = len(body) if body else 0
+    if not body or route_path != "/v1/chat/completions":
+        return _empty_sanitized_features(body_b)
+    try:
+        payload = json.loads(body.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return _empty_sanitized_features(body_b)
+    return extract_sanitized_request_features_from_payload(route_path, payload, body_b=body_b)
+
+
+class ObserveLogger:
+    """Thread-safe de-identified JSONL rotating logger (10 MiB x 3, 7-day retention).
+
+    Write errors never raise or interrupt relay traffic; they only increment `write_error_count`.
+    """
+
+    def __init__(
+        self,
+        path: Path | None,
+        *,
+        max_bytes: int = 10 * 1024 * 1024,
+        backup_count: int = 3,
+        retention_days: int = 7,
+        now_wall_fn: Callable[[], float] = time.time,
+    ) -> None:
+        self.path = Path(path) if path is not None else None
+        self.max_bytes = max(1024, int(max_bytes))
+        self.backup_count = max(1, int(backup_count))
+        self.retention_days = max(1, int(retention_days))
+        self._now_wall = now_wall_fn
+        self._lock = threading.Lock()
+        self.write_error_count = 0
+        self.written_count = 0
+        self._last_prune_wall = 0.0
+
+    def _backup_path(self, index: int) -> Path:
+        assert self.path is not None
+        return self.path.with_name(f"{self.path.name}.{index}")
+
+    def _prune_expired_locked(self, now_ts: float) -> None:
+        if self.path is None:
+            return
+        cutoff = now_ts - (self.retention_days * 86400.0)
+        for idx in range(1, self.backup_count + 1):
+            bp = self._backup_path(idx)
+            try:
+                if bp.is_file() and bp.stat().st_mtime < cutoff:
+                    bp.unlink()
+            except OSError:
+                pass
+        self._last_prune_wall = now_ts
+
+    def _rotate_if_needed_locked(self, incoming_len: int) -> None:
+        if self.path is None or not self.path.is_file():
+            return
+        try:
+            cur_size = self.path.stat().st_size
+        except OSError:
+            return
+        if cur_size + incoming_len <= self.max_bytes:
+            return
+        oldest = self._backup_path(self.backup_count)
+        try:
+            if oldest.exists():
+                oldest.unlink()
+        except OSError:
+            pass
+        for idx in range(self.backup_count - 1, 0, -1):
+            src = self._backup_path(idx)
+            dst = self._backup_path(idx + 1)
+            if src.exists():
+                os.replace(src, dst)
+        if self.path.exists():
+            os.replace(self.path, self._backup_path(1))
+
+    def emit(self, record: dict) -> bool:
+        if self.path is None:
+            return False
+        try:
+            line = (json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+        except (TypeError, ValueError):
+            with self._lock:
+                self.write_error_count += 1
+            return False
+
+        with self._lock:
+            try:
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                now_ts = self._now_wall()
+                if now_ts - self._last_prune_wall >= 3600.0:
+                    self._prune_expired_locked(now_ts)
+                self._rotate_if_needed_locked(len(line))
+                with self.path.open("ab") as fh:
+                    fh.write(line)
+                self.written_count += 1
+                return True
+            except OSError:
+                self.write_error_count += 1
+                return False
+
+
+def _round_ms(delta_sec: float | None) -> float | None:
+    if delta_sec is None:
+        return None
+    return round(max(0.0, delta_sec * 1000.0), 2)
+
+
+def _classify_http_status(status: int) -> str:
+    if 200 <= status < 300:
+        return "ok"
+    if status == 400:
+        return "upstream_400"
+    if status == 401:
+        return "upstream_401"
+    if status == 403:
+        return "upstream_403"
+    if status == 429:
+        return "upstream_429"
+    if 400 <= status < 500:
+        return "upstream_4xx"
+    if status == 502:
+        return "upstream_502"
+    if 500 <= status < 600:
+        return "upstream_5xx"
+    return "other"

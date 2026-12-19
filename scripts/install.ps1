@@ -1,15 +1,15 @@
 ﻿<#
 .SYNOPSIS
-    Antigravity × Gemini Web Stack (v3.0.1) Windows 一键安装与初始化脚本。
+    Antigravity × Gemini Web Stack (v3.1.0) Windows 一键安装与初始化脚本。
 .DESCRIPTION
     在新电脑上自动完成：
       1. 检查 Python 3.10+ 与可选 Node.js 20+
       2. 自动从 GitHub Release 下载并校验 SHA-256 预编译网关（或加 -FromSource 从源码编译）
       3. 生成本机独立随机密钥与配置文件（不覆盖已有文件）
-      4. 启动 8083 网关 + 8084 中转 + 单实例保活看门狗，并自动对齐 API 密钥与 v3.0.1 调优参数
+      4. 启动 8083 网关 + 8084 中转 + 单实例保活看门狗，并自动对齐 API 密钥与 v3.1.0 调优参数
       5. 如检测到本机安装了 Antigravity Lab，自动注册 4 档模型、画图/搜索 MCP 与「网页额度监控」侧栏插件
 .PARAMETER Version
-    要下载的 GitHub Release 标签，默认 v3.0.1。
+    要下载的 GitHub Release 标签，默认 v3.1.0。
 .PARAMETER Repo
     GitHub 仓库路径（owner/repo）。
 .PARAMETER FromSource
@@ -22,7 +22,7 @@
     可选，手动指定下载 Release 时使用的 HTTP 代理（默认自动探测 7897/7890/10809/10808）。
 #>
 param(
-    [string]$Version = "v3.0.1",
+    [string]$Version = "v3.1.0",
     [string]$Repo = "ningmengningmeng233-sys/antigravity-gemini-web-stack",
     [switch]$FromSource,
     [switch]$SkipLab,
@@ -178,8 +178,8 @@ if ($LASTEXITCODE -ne 0) {
     Write-Warning "后台服务启动返回非零退出码，请检查本机代理是否已开启，或查看 start-log.txt。"
 }
 
-# 5. Sync API key + apply v3.0.1 tuned gateway settings
-Write-Step "5/6 对齐本机 API 密钥并写入 v3.0.1 推荐防降级/并发参数"
+# 5. Sync API key + apply v3.1.0 tuned gateway settings
+Write-Step "5/6 对齐本机 API 密钥并写入 v3.1.0 推荐防降级/并发参数"
 & $pyExe (Join-Path $RepoRoot "tools\bootstrap-stack.py") sync-gateway --root $RepoRoot --apply-gateway-tuning
 if ($LASTEXITCODE -ne 0) {
     Write-Warning "网关参数对齐失败（可能 8083 尚未就绪），待 8083 启动后可重跑 scripts\install.ps1。"

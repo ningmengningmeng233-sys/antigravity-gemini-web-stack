@@ -255,8 +255,11 @@ def test_no_hardcoded_machine_paths_or_third_party_imports():
         TOOLS_DIR / "health-check.py",
         TOOLS_DIR / "stack-ctl.py",
     ]
+    vbs_path = ROOT / "launch-lab.vbs"
+    if not vbs_path.exists():
+        vbs_path = ROOT / "启动反重力Lab.vbs"
     text_files = runtime_py_files + [
-        ROOT / "launch-lab.vbs",
+        vbs_path,
         ROOT / "stack-config.example.json",
         ROOT / "EMBEDDING.md",
     ]
@@ -268,11 +271,11 @@ def test_no_hardcoded_machine_paths_or_third_party_imports():
         if len(cur_user) >= 3:
             assert cur_user not in low, f"Hardcoded username found in {fp.name}"
         assert not re.search(r"[a-z]:[/\\]users[/\\]", low), f"Hardcoded Windows user home path found in {fp.name}"
-        assert r"f:\ai\tools" not in low, f"Hardcoded F:\\AI\\tools path found in {fp.name}"
+        assert not re.search(r"[a-z]:[/\\]ai[/\\]tools", low), f"Hardcoded local tools path found in {fp.name}"
 
     # Verify VBS is 100% pure ASCII so Windows Script Host never hits encoding/mojibake bugs
-    vbs_bytes = (ROOT / "launch-lab.vbs").read_bytes()
-    assert all(b < 128 for b in vbs_bytes), "启动反重力Lab.vbs must be pure ASCII for cross-locale WSH safety"
+    vbs_bytes = vbs_path.read_bytes()
+    assert all(b < 128 for b in vbs_bytes), f"{vbs_path.name} must be pure ASCII for cross-locale WSH safety"
 
     # Verify zero third-party imports in runtime Python scripts
     stdlib = set(getattr(sys, "stdlib_module_names", set())) | {"__future__", "runtime_config"}

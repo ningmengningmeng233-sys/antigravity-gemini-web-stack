@@ -1,14 +1,14 @@
-# Antigravity × Gemini Web Stack (v3.0.1)
+# Antigravity × Gemini Web Stack (v3.1.0)
 
 一套**开箱即用、可跨电脑一键部署、零 Python 第三方依赖**的 Gemini 网页版额度聚合与工程化中转技术栈。
 
-> **上手前必看**：所有账号防风控红线、代理避坑、跨机迁移禁忌与日常维护纪律已完整整理在 **[注意事项与避坑指南（CAUTIONS.md）](./CAUTIONS.md)**，建议新电脑部署前先花 2 分钟扫一眼。
+> **上手前必看**：所有账号防风控红线、代理避坑、跨机迁移禁忌与日常维护纪律已完整整理在 **[注意事项与避坑指南（CAUTIONS.md）](./CAUTIONS.md)**，建议新电脑部署前先花 2 分钟扫一眼。版本更新记录详见 **[CHANGELOG.md](./CHANGELOG.md)**。
 
 它把你浏览器里已登录的 Google Gemini 网页版账号（Ultra / Pro 等）安全转化为本机 `127.0.0.1` 的标准 **OpenAI API**、**Anthropic Messages API** 以及 **Nano Banana 2K 生图/搜索 MCP**，并配套 Antigravity Lab 侧栏**「网页额度监控」**插件与单实例后台保活看门狗。
 
 ---
 
-## 核心特性一览（v3.0.1）
+## 核心特性一览（v3.1.0）
 
 - **双协议 + 多媒体 MCP 一站式出口（`127.0.0.1:8084`）**
   - **OpenAI 兼容**：`POST /v1/chat/completions`、`GET /v1/models`（自动注入本机密钥、对外声明 1M 上下文与识图能力）。
@@ -17,12 +17,11 @@
 - **480KB 三层渐进式上下文预算（解决长对话“越聊越傻 / 后面不会调工具”）**
   - 优先无损压缩历史中已过期的只读工具结果，充分利用网页端实测验证过的 **480KB 附件可读区**。
   - 超限时严格保护首部指令、最新用户消息、报错日志、文件修改记录及未闭环的原子工具调用组，杜绝“静默丢指令”或工具 ID 错配。
-- **v3.0.1 稳定性与高并发实机调优**
-  - **防降级与最新模型对齐**：完整支持 `gemini-4-helium`（极速轻量档，兼容 `gemini-4-hydrogen`）、`gemini-4-neon`、`gemini-4-carbon`、`gemini-4-argon`；开启 `strict_model=true` 防止高档位被悄悄降级，同时避免把 Google 正常升级的 `Helium` 误杀成 429。
-  - **并发防挂死**：30 秒首字节超时快速切号（仅对纯文字/工具轮生效，不误杀画图/生视频）、20 秒空闲连接清理、同代理 350ms 轻度错峰，消除并发请求卡死。
-  - **断连秒级释放**：客户端超时或主动取消时，`8084 → 8083` 毫秒级透传断开，立刻释放上游账号槽位，不再后台白白空跑。
-  - **附件 SHA-256 缓存**：大上下文附件 12 小时内容寻址缓存 + 过期自动重传，显著降低多轮耗时。
-  - **引用标号自动净化**：流式无感剥离网页端残留的 `[cite:...]` 乱码标记。
+- **v3.1.0 架构解耦、性能跃升与并发加固**
+  - **大上下文预处理 ~20x 提速**：8084 中转层完成高内聚模块拆分（`relay_transport` / `relay_observability` / `relay_preprocess` / `relay_anthropic_handler` / `relay_stream`），600KB 负载预处理延迟从 ~484ms 降至 ~25ms（1.5MB 从 ~1463ms 降至 ~66ms）。
+  - **账号池 least-in-flight 公平调度与防降级加固**：8083 Go 网关对话主路径接入最少在途请求（`least-in-flight`）动态分派（`Once + defer` 防槽位泄漏）、配额重置判定升级为 `singleflight + CAS` 防雪崩、跨族防降级保留 `isKnownModelFamily` 兜底，支持 `gemini-4-helium`（兼容 `gemini-4-hydrogen`）、`gemini-4-neon`、`gemini-4-carbon`、`gemini-4-argon`。
+  - **Anthropic & OpenAI 断连毫秒级释放**：修复 `Connection: close` 场景下 Anthropic `/v1/messages` 流式断连透传问题，客户端断开后 `<100ms` 透传至 8083 记录 `499` 并释放账号槽位，同步完善晚到思考过滤与延迟提交前 `: ping` 防早提交保护。
+  - **并发防挂死与附件缓存**：30 秒首字节超时快速切号（不误杀画图/生视频）、20 秒空闲连接清理、同代理 350ms 轻度错峰、大上下文附件 12 小时 SHA-256 内容寻址缓存与流式 `[cite:...]` 引用自动净化。
 - **安全与隐私收口**
   - `8083` 与 `8084` 默认**仅监听本机回环地址 `127.0.0.1`**。
   - `8084` 仅放行 5 条推理/探活路由，**严禁代理任何 `/admin/*` 管理接口**。
@@ -77,10 +76,10 @@ cd antigravity-gemini-web-stack
 
 安装脚本会自动完成全部准备工作（全程不覆盖已有配置）：
 1. 检查 Python / Node.js 环境；
-2. 从 GitHub Release `v3.0.1` 自动下载 `gemini-web2api-go-windows-amd64.exe` 并校验 `SHA256SUMS.txt`；
+2. 从 GitHub Release `v3.1.0` 自动下载 `gemini-web2api-go-windows-amd64.exe` 并校验 `SHA256SUMS.txt`；
 3. 生成本机配置文件（`config.json`、`stack-config.json`）与独立随机密钥（`api-key.txt`、`admin-token.txt`）；
 4. 启动 `8083` 网关 + `8084` 中转 + 单实例看门狗；
-5. 自动将 `api-key.txt` 与 `8083` 对齐，并写入 v3.0.1 实机调优参数（`multi_turn=false`、`strict_model=true`、`auto_delete_conversation=true`、`web_channel=true`、`image_upscale=true`、`per_ip_rph=1200`）；
+5. 自动将 `api-key.txt` 与 `8083` 对齐，并写入 v3.1.0 实机调优参数（`multi_turn=false`、`strict_model=true`、`auto_delete_conversation=true`、`web_channel=true`、`image_upscale=true`、`per_ip_rph=1200`）；
 6. 如果这台电脑安装了 **Antigravity Lab**，自动注册 4 档模型、`gemini-web-media` MCP 以及「网页额度监控」侧栏插件（并自动写入这台电脑的真实目录路径）。
 
 > 常用安装参数：
@@ -173,10 +172,18 @@ pytest -q
 python recheck_v2_local.py
 python recheck_v21_supp_local.py
 
-# 3. 侧栏额度监控插件单测（需 Node.js 22+）
+# 3. 侧栏额度监控插件与 Cookie 同步扩展单测（需 Node.js 22+）
 cd ..\plugins\web-quota-monitor\sidecars\monitor
-node --test test_quota_service.mjs test_quota_snapshot.mjs
+node --test test_quota_service.mjs test_quota_snapshot.mjs test_quota_contracts.mjs
+cd ..\..\..\..\sync-extension
+node --test test_sync_extension.mjs
 ```
+
+### 从本地生产目录防漂移同步（维护者专用）
+```powershell
+python scripts/sync-from-prod.py --prod-root "<生产目录>" --plugin-root "<监控插件目录>" --dry-run
+```
+该脚本自动保留仓内独有初始化工具（`bootstrap-stack.py`）、清理废弃脚本、强制保持 `sidecar.json` 中 `WEBQUOTA_ROOT=""`，并执行内置隐私零泄露扫描。
 
 ### 无头嵌入其他程序
 详见 [EMBEDDING.md](./EMBEDDING.md)。
