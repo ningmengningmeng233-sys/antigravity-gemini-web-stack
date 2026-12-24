@@ -178,6 +178,13 @@ func getDB() *dbx {
 	return dbw
 }
 
+// closeDB cleanly closes the SQLite connection during graceful shutdown so WAL flushes safely.
+func closeDB() {
+	if db != nil {
+		_ = db.Close()
+	}
+}
+
 // Request rows ───────────────────────────────────────────────────────────────
 
 type RequestRow struct {

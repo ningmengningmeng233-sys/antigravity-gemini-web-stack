@@ -4,6 +4,21 @@
 
 ---
 
+## [v4.0.1] - 2026-12-24
+
+### 运行时安全与生命周期加固（同步 C1 级工程实践）
+- **全端口 `SO_EXCLUSIVEADDRUSE` 防劫持监听**：
+  - Go `8083` 网关新增 `listen_windows.go`（`net.ListenConfig.Control` + `windows.SO_EXCLUSIVEADDRUSE`），Python `8084` 中转 `RelayHTTPServer.server_bind` 同步开启 `socket.SO_EXCLUSIVEADDRUSE`，彻底阻断 Windows 同机 `SO_REUSEADDR` 端口抢占。
+- **8084 中转 49 项请求头全分类清洗**：
+  - `tools/relay_transport.py` 新增 `REQUEST_STRIP_HEADERS`、动态 `Connection:` 令牌解析与 `should_strip_upstream_request_header()`，在转发至上游前系统剥离凭据/身份类（`Cookie`、`CF-Access-*`、`X-Auth-Token` 等）、代理链伪造类（`Forwarded`、`X-Forwarded-*`、`X-Real-IP`、`X-Organization-UUID`、`Anthropic-Organization-Id` 等）以及逐跳防走私类（`Content-MD5`、`Content-Digest`、`Digest`、`Expect`、`Proxy-*` 与动态 `Connection` 列表头），同时保留合法业务头（`Content-Type`、`Anthropic-Version`、`Anthropic-Beta` 等）。
+- **`NO_PROXY` 无损去重合并 + 全面消除命令行明文 `--admin-token`**：
+  - `tools/runtime_config.py` 新增 `merge_no_proxy()` / `apply_merged_no_proxy()`，子进程启动时完整保留用户已有直连规则（如 Tailscale `*.ts.net`、Clash 内网段）并去重补齐 `127.0.0.1,localhost`。
+  - `tools/start-all.py` 与 `tools/service-watchdog.py` 全部改为通过 `ADMIN_TOKEN` 环境变量向 8083 网关传递管理口令，彻底消除进程列表中的命令行明文凭据。
+- **Windows 命名内核事件优雅退出握手**：
+  - Go `8083`（`Local\AgyGeminiGatewayExit_<port>` + `--signal-exit` + `server.Shutdown` + `closeDB`）、Python `8084`（`Local\AgyGeminiRelayExit_<port>` + `--signal-exit`）与看门狗（`Local\AgyGeminiWatchdogExit_<hash>` + `--signal-exit`）统一接入优雅退出握手；`tools/stack-ctl.py` 在 Windows 下停服优先发命名事件等待进程自行刷盘释放互斥锁退出，仅在超时后才兜底强杀。
+
+---
+
 ## [v4.0.0] - 2026-12-19
 
 ### 架构里程碑：两大部署模式（纯 Go 单二进制直连 vs Antigravity Lab 完整套件）

@@ -99,6 +99,9 @@ _CancellableHTTPResponse = _transport._CancellableHTTPResponse
 _HTTPResponseAdapter = _transport._HTTPResponseAdapter
 open_cancellable_loopback = _transport.open_cancellable_loopback
 HOP_BY_HOP = _transport.HOP_BY_HOP
+REQUEST_STRIP_HEADERS = _transport.REQUEST_STRIP_HEADERS
+extract_connection_tokens = _transport.extract_connection_tokens
+should_strip_upstream_request_header = _transport.should_strip_upstream_request_header
 DEFAULT_MAX_REQUEST_BODY_BYTES = _transport.DEFAULT_MAX_REQUEST_BODY_BYTES
 RequestBodyTooLargeError = _transport.RequestBodyTooLargeError
 resolve_secret_path = _transport.resolve_secret_path
@@ -560,10 +563,11 @@ class Relay(BaseHTTPRequestHandler):
         clean_path = strip_sensitive_query_params(raw_path)
         target = config.upstream.rstrip("/") + clean_path
         request = urllib.request.Request(target, data=body, method=self.command)
+        conn_tokens = extract_connection_tokens(self.headers)
         for name, value in self.headers.items():
             low = name.lower()
             if (
-                low in HOP_BY_HOP
+                should_strip_upstream_request_header(low, conn_tokens)
                 or low in ("x-request-id", "x-relay-budget-applied")
                 or (override_path is not None and low.startswith("anthropic-"))
             ):
@@ -1361,6 +1365,11 @@ class RelayHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
     error_log_path: Path | None = None
 
+    def server_bind(self) -> None:
+        if sys.platform == "win32" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
+
     def handle_error(self, request, client_address) -> None:
         exc_type, _, _ = sys.exc_info()
         if exc_type is not None and issubclass(exc_type, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)):
@@ -1383,6 +1392,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--proxy-port", type=int, default=None, help="Local proxy port for availability probe")
     parser.add_argument("--config", default=None, help="Optional path to stack-config.json")
     parser.add_argument("--root", default=None, help="Optional stack root directory")
+    parser.add_argument(
+        "--signal-exit",
+        action="store_true",
+        help="Signal a running relay instance on --port to shut down gracefully (Windows)",
+    )
     return parser.parse_args(argv)
 
 
@@ -1417,6 +1431,10 @@ def main(argv: list[str] | None = None) -> None:
         ns.port if ns.port is not None
         else (ns.positional_port if ns.positional_port is not None else (stack_cfg.relay.port if stack_cfg else default_port))
     )
+    if getattr(ns, "signal_exit", False):
+        if rc is not None and rc.signal_named_exit_event(rc.relay_exit_event_name(port)):
+            return
+        raise SystemExit(1)
     config = build_default_config(base_dir=Path(ns.root) if ns.root else None, stack_config=stack_cfg)
     config.listen_host = host
     if ns.upstream:
@@ -1458,6 +1476,11 @@ def main(argv: list[str] | None = None) -> None:
                 signal.signal(sig_obj, _graceful_stop)
             except (ValueError, OSError):
                 pass
+    if rc is not None:
+        rc.start_named_exit_event_watcher(
+            rc.relay_exit_event_name(server.server_address[1]),
+            lambda: threading.Thread(target=server.shutdown, daemon=True).start(),
+        )
 
     if sys.stdout is not None:
         try:

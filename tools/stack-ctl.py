@@ -298,6 +298,56 @@ def _terminate_pid_windows(pid: int) -> bool:
         k32.CloseHandle(handle)
 
 
+def _pid_alive_windows(pid: int) -> bool:
+    if sys.platform != "win32" or pid <= 0:
+        return False
+    SYNCHRONIZE = 0x00100000
+    WAIT_TIMEOUT = 0x00000102
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_bool, ctypes.c_uint32]
+    k32.OpenProcess.restype = ctypes.c_void_p
+    k32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+    k32.WaitForSingleObject.restype = ctypes.c_uint32
+    k32.CloseHandle.argtypes = [ctypes.c_void_p]
+    k32.CloseHandle.restype = ctypes.c_bool
+    handle = k32.OpenProcess(SYNCHRONIZE, False, int(pid))
+    if not handle:
+        return False
+    try:
+        return k32.WaitForSingleObject(handle, 0) == WAIT_TIMEOUT
+    finally:
+        k32.CloseHandle(handle)
+
+
+def _stop_role_windows(
+    pids: list[int],
+    event_name: str,
+    *,
+    grace_sec: float = 3.0,
+) -> list[int]:
+    """Signal Windows named exit event first, wait for clean exit, then fall back to TerminateProcess."""
+    if not pids:
+        return []
+    stopped: list[int] = []
+    remaining = [int(p) for p in pids if int(p) > 0]
+    if event_name and _RC.signal_named_exit_event(event_name):
+        deadline = time.monotonic() + max(0.0, float(grace_sec))
+        while remaining and time.monotonic() < deadline:
+            still_alive: list[int] = []
+            for pid in remaining:
+                if _pid_alive_windows(pid):
+                    still_alive.append(pid)
+                else:
+                    stopped.append(pid)
+            remaining = still_alive
+            if remaining:
+                time.sleep(0.1)
+    for pid in remaining:
+        if _terminate_pid_windows(pid):
+            stopped.append(pid)
+    return stopped
+
+
 def _terminate_pid(pid: int) -> bool:
     if sys.platform == "win32":
         return _terminate_pid_windows(pid)
@@ -309,11 +359,20 @@ def stop_stack(stack_cfg, *, drain_timeout_sec: float = 10.0, keep_lock: bool = 
     lock_res = set_maintenance_lock(stack_cfg, enabled=True, reason="stack-ctl stop", drain_timeout_sec=drain_timeout_sec)
     pids = _find_stack_pids(stack_cfg)
     stopped: dict[str, list[int]] = {"watchdog": [], "relay": [], "gateway": []}
+    role_events = {
+        "watchdog": _RC.watchdog_exit_event_name(stack_cfg.watchdog.mutex_name),
+        "relay": _RC.relay_exit_event_name(stack_cfg.relay.port),
+        "gateway": _RC.gateway_exit_event_name(stack_cfg.gateway.port),
+    }
     # Stop watchdog first so it cannot race, then relay, then gateway
     for role in ("watchdog", "relay", "gateway"):
-        for pid in pids.get(role, []):
-            if _terminate_pid(pid):
-                stopped[role].append(pid)
+        role_pids = pids.get(role, [])
+        if sys.platform == "win32":
+            stopped[role].extend(_stop_role_windows(role_pids, role_events[role]))
+        else:
+            for pid in role_pids:
+                if _terminate_pid(pid):
+                    stopped[role].append(pid)
     # Wait briefly for sockets and mutex to close
     deadline = time.monotonic() + 5.0
     while time.monotonic() < deadline:

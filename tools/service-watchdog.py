@@ -255,15 +255,25 @@ class ServiceWatchdog:
             return False
 
     @staticmethod
-    def _default_spawn(cmd: list[str], cwd: Path) -> None:
+    def _default_spawn(cmd: list[str], cwd: Path, env: dict[str, str] | None = None) -> None:
         subprocess.Popen(
             cmd,
             cwd=str(cwd),
+            env=env,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             **_bg_popen_kwargs(),
         )
+
+    def _invoke_spawn(self, cmd: list[str], cwd: Path, env: dict[str, str] | None = None) -> None:
+        if self._spawn is self._default_spawn:
+            self._default_spawn(cmd, cwd, env=env)
+            return
+        try:
+            self._spawn(cmd, cwd, env=env)  # type: ignore[call-arg]
+        except TypeError:
+            self._spawn(cmd, cwd)
 
     def _can_restart(self, service: str) -> bool:
         now = self._now()
@@ -317,7 +327,7 @@ class ServiceWatchdog:
             self._record_restart("interface")
             return False
         token = self._admin_token or load_admin_token(self.config.root)
-        cmd = [str(exe), "--port", str(self.config.gateway_port), "--admin-token", token]
+        cmd = [str(exe), "--port", str(self.config.gateway_port)]
         cfg_file = self.config.gateway_config_file
         if cfg_file is None:
             cand_cfg = self.config.root / "config.json"
@@ -332,7 +342,10 @@ class ServiceWatchdog:
             cmd.extend(["--proxy", self.config.proxy_url])
         if self.config.gateway_extra_args:
             cmd.extend(self.config.gateway_extra_args)
-        self._spawn(cmd, self.config.root)
+        child_env = _RC.apply_merged_no_proxy(os.environ.copy())
+        if token:
+            child_env["ADMIN_TOKEN"] = token
+        self._invoke_spawn(cmd, self.config.root, env=child_env)
         self._record_restart("interface")
         self._consecutive_failures["interface"] = 0
         self._log(f"restarted gateway ({self.config.gateway_port})")
@@ -361,7 +374,8 @@ class ServiceWatchdog:
         ]
         if self.config.config_path is not None:
             cmd.extend(["--config", str(self.config.config_path)])
-        self._spawn(cmd, self.config.root)
+        child_env = _RC.apply_merged_no_proxy(os.environ.copy())
+        self._invoke_spawn(cmd, self.config.root, env=child_env)
         self._record_restart("relay")
         self._consecutive_failures["relay"] = 0
         self._log(f"restarted local-relay.py ({self.config.relay_port})")
@@ -478,6 +492,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--once", action="store_true", help="Run one tick and exit")
     parser.add_argument("--config", default=None, help="Optional path to stack-config.json")
     parser.add_argument("--root", default=None, help="Optional stack root directory")
+    parser.add_argument(
+        "--signal-exit",
+        action="store_true",
+        help="Signal a running watchdog instance to release mutex and exit gracefully (Windows)",
+    )
     return parser.parse_args(argv)
 
 
@@ -485,6 +504,8 @@ def main(argv: list[str] | None = None) -> int:
     ns = parse_args(sys.argv[1:] if argv is None else argv)
     stack_cfg = _RC.load_stack_config(root=ns.root, config_path=ns.config, probe_proxy=True)
     cfg = WatchdogConfig.from_stack_config(stack_cfg)
+    if getattr(ns, "signal_exit", False):
+        return 0 if _RC.signal_named_exit_event(_RC.watchdog_exit_event_name(cfg.mutex_name)) else 1
     # In live daemon mode without explicit JSON/env override, require 3 consecutive local failures
     if (
         not ns.once
@@ -516,6 +537,13 @@ def main(argv: list[str] | None = None) -> int:
                 signal.signal(sig_obj, _handle_stop_signal)
             except (ValueError, OSError):
                 pass
+    _RC.start_named_exit_event_watcher(
+        _RC.watchdog_exit_event_name(cfg.mutex_name),
+        lambda: (
+            stop_event.set(),
+            append_log(cfg.log_path, "watchdog received graceful exit event, shutting down"),
+        ),
+    )
 
     try:
         if ns.once:

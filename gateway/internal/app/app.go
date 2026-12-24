@@ -1,6 +1,7 @@
 package app
 
 import (
+	"errors"
 	"flag"
 	"fmt"
 	"net"
@@ -43,6 +44,7 @@ func Run() {
 	adminToken := flag.String("admin-token", "", "admin token (empty = no auth, only safe on 127.0.0.1)")
 	apiKey := flag.String("api-key", "", "API key for /v1/* (locked). Empty = use kv-table key (auto-gen on first boot, mutable from admin UI)")
 	showVersion := flag.Bool("version", false, "print version and exit")
+	signalExit := flag.Bool("signal-exit", false, "signal running gateway on --port to exit gracefully (Windows)")
 	flag.Parse()
 
 	if *showVersion {
@@ -56,6 +58,12 @@ func Run() {
 	}
 	if *port > 0 {
 		cfg.Port = *port
+	}
+	if *signalExit {
+		if signalGatewayExitEvent(gatewayExitEventName(cfg.Port)) {
+			return
+		}
+		os.Exit(1)
 	}
 	if *cookieFile != "" {
 		cfg.CookieFile = *cookieFile
@@ -97,11 +105,13 @@ func Run() {
 	}
 	// 先绑定端口再打印横幅：端口被占时不会印出 Listening，印出来时端口已经能连，
 	// 拉起本程序的父进程可以把 Listening 这一行当就绪信号（#101）。
-	ln, err := net.Listen("tcp", addr)
+	ln, err := listenTCPExclusive(addr)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "server error: %v\n", err)
 		os.Exit(1)
 	}
+	boundPort := ln.Addr().(*net.TCPAddr).Port
+	shutdownDone := startGracefulShutdownListener(server, boundPort, closeDB)
 
 	cookieStatus := "none (anonymous)"
 	if total, enabled := accountCount(); enabled > 0 {
@@ -145,10 +155,11 @@ func Run() {
 	fmt.Println()
 	warnEnvProxyIgnored()
 
-	if err := server.Serve(ln); err != nil {
+	if err := server.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		fmt.Fprintf(os.Stderr, "server error: %v\n", err)
 		os.Exit(1)
 	}
+	<-shutdownDone
 }
 
 // buildHTTPMux 构建完整的 HTTP 路由表（供 Run 与端到端路由鉴权单测共用）。

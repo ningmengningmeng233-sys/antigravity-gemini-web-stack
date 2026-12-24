@@ -348,6 +348,7 @@ HOP_BY_HOP = {
     "proxy-authorization",
     "te",
     "trailer",
+    "trailers",
     "transfer-encoding",
     "upgrade",
     "host",
@@ -356,7 +357,105 @@ HOP_BY_HOP = {
     "x-api-key",
     "x-goog-api-key",
     "accept-encoding",
+    "proxy-connection",
 }
+
+CREDENTIAL_IDENTITY_HEADERS = frozenset({
+    "authorization",
+    "x-api-key",
+    "x-goog-api-key",
+    "api-key",
+    "x-auth-token",
+    "x-access-token",
+    "x-authorization",
+    "x-api-token",
+    "x-lingo-token",
+    "cf-access-token",
+    "cf-access-jwt-assertion",
+    "cf-access-client-id",
+    "cf-access-client-secret",
+    "cookie",
+    "set-cookie",
+    "proxy-authorization",
+})
+
+PROXY_CHAIN_SPOOF_HEADERS = frozenset({
+    "host",
+    "forwarded",
+    "x-forwarded-for",
+    "x-forwarded-host",
+    "x-forwarded-proto",
+    "x-forwarded-port",
+    "x-forwarded-server",
+    "x-forwarded-prefix",
+    "x-real-ip",
+    "cf-connecting-ip",
+    "true-client-ip",
+    "x-client-ip",
+    "x-original-forwarded-for",
+    "x-ssl-client-cert",
+    "x-c1-ingress",
+    "x-organization-uuid",
+    "anthropic-organization-id",
+})
+
+FRAMING_HOP_BY_HOP_HEADERS = frozenset({
+    "connection",
+    "content-encoding",
+    "content-md5",
+    "content-digest",
+    "digest",
+    "content-length",
+    "transfer-encoding",
+    "expect",
+    "te",
+    "trailer",
+    "trailers",
+    "upgrade",
+    "proxy-connection",
+    "proxy-authenticate",
+    "keep-alive",
+    "accept-encoding",
+})
+
+REQUEST_STRIP_HEADERS = frozenset(
+    CREDENTIAL_IDENTITY_HEADERS
+    | PROXY_CHAIN_SPOOF_HEADERS
+    | FRAMING_HOP_BY_HOP_HEADERS
+)
+
+
+def extract_connection_tokens(headers) -> frozenset[str]:
+    """Parse dynamic header names listed in one or more `Connection:` headers."""
+    if headers is None:
+        return frozenset()
+    raw_values: list[str] = []
+    if hasattr(headers, "get_all"):
+        raw_values = list(headers.get_all("Connection") or [])
+    elif hasattr(headers, "items"):
+        raw_values = [str(v) for k, v in headers.items() if str(k).lower() == "connection"]
+    tokens: set[str] = set()
+    for val in raw_values:
+        for part in str(val).split(","):
+            tok = part.strip().lower()
+            if tok:
+                tokens.add(tok)
+    return frozenset(tokens)
+
+
+def should_strip_upstream_request_header(
+    name: str,
+    connection_tokens: frozenset[str] = frozenset(),
+) -> bool:
+    """Return True if a client request header must be stripped before upstream forwarding."""
+    low = str(name or "").strip().lower()
+    if not low:
+        return True
+    return (
+        low in REQUEST_STRIP_HEADERS
+        or low.startswith("proxy-")
+        or low in connection_tokens
+    )
 
 
 def resolve_secret_path(filename: str, base_dir: Path | None = None) -> Path:

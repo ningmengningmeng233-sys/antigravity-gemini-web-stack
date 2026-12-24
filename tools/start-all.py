@@ -343,7 +343,7 @@ def _start_stack_locked(
     if not iface_up:
         gw_exe = stack_cfg.gateway.exe
         if gw_exe.is_file():
-            gw_cmd = [str(gw_exe), "--port", str(stack_cfg.gateway.port), "--admin-token", token]
+            gw_cmd = [str(gw_exe), "--port", str(stack_cfg.gateway.port)]
             gw_cfg_file = getattr(stack_cfg.gateway, "config_file", None)
             if gw_cfg_file is None:
                 cand_cfg = active_root / "config.json"
@@ -358,9 +358,13 @@ def _start_stack_locked(
                 gw_cmd.extend(["--proxy", stack_cfg.proxy.url])
             if stack_cfg.gateway.extra_args:
                 gw_cmd.extend(stack_cfg.gateway.extra_args)
+            gw_env = _RC.apply_merged_no_proxy(os.environ.copy())
+            if token:
+                gw_env["ADMIN_TOKEN"] = token
             subprocess.Popen(
                 gw_cmd,
                 cwd=str(active_root),
+                env=gw_env,
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
@@ -396,6 +400,7 @@ def _start_stack_locked(
             subprocess.Popen(
                 rl_cmd,
                 cwd=str(active_root),
+                env=_RC.apply_merged_no_proxy(os.environ.copy()),
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
@@ -420,6 +425,7 @@ def _start_stack_locked(
             subprocess.Popen(
                 wd_cmd,
                 cwd=str(active_root),
+                env=_RC.apply_merged_no_proxy(os.environ.copy()),
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,

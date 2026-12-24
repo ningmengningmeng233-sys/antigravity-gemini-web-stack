@@ -406,6 +406,14 @@ def _kernel32():
     k32 = ctypes.WinDLL("kernel32", use_last_error=True)
     k32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_bool, ctypes.c_wchar_p]
     k32.CreateMutexW.restype = ctypes.c_void_p
+    k32.CreateEventW.argtypes = [ctypes.c_void_p, ctypes.c_bool, ctypes.c_bool, ctypes.c_wchar_p]
+    k32.CreateEventW.restype = ctypes.c_void_p
+    k32.OpenEventW.argtypes = [ctypes.c_uint32, ctypes.c_bool, ctypes.c_wchar_p]
+    k32.OpenEventW.restype = ctypes.c_void_p
+    k32.SetEvent.argtypes = [ctypes.c_void_p]
+    k32.SetEvent.restype = ctypes.c_bool
+    k32.ResetEvent.argtypes = [ctypes.c_void_p]
+    k32.ResetEvent.restype = ctypes.c_bool
     k32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
     k32.WaitForSingleObject.restype = ctypes.c_uint32
     k32.ReleaseMutex.argtypes = [ctypes.c_void_p]
@@ -413,6 +421,106 @@ def _kernel32():
     k32.CloseHandle.argtypes = [ctypes.c_void_p]
     k32.CloseHandle.restype = ctypes.c_bool
     return k32
+
+
+def merge_no_proxy(
+    existing: str | None,
+    required: tuple[str, ...] = ("127.0.0.1", "localhost"),
+) -> str:
+    """Merge loopback bypass entries into an existing NO_PROXY value without duplicates."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for part in str(existing or "").split(","):
+        item = part.strip()
+        if not item:
+            continue
+        key = item.lower()
+        if key not in seen:
+            seen.add(key)
+            out.append(item)
+    for req in required:
+        item = str(req or "").strip()
+        if not item:
+            continue
+        key = item.lower()
+        if key not in seen:
+            seen.add(key)
+            out.append(item)
+    return ",".join(out)
+
+
+def apply_merged_no_proxy(
+    env: dict[str, str],
+    required: tuple[str, ...] = ("127.0.0.1", "localhost"),
+) -> dict[str, str]:
+    """Preserve user NO_PROXY/no_proxy entries (e.g. Tailscale/Clash) while ensuring loopback bypass."""
+    existing_parts: list[str] = []
+    has_lower = False
+    for k, v in list(env.items()):
+        if k.lower() == "no_proxy":
+            if k == "no_proxy":
+                has_lower = True
+            if str(v or "").strip():
+                existing_parts.append(str(v))
+    merged = merge_no_proxy(",".join(existing_parts), required=required)
+    env["NO_PROXY"] = merged
+    if has_lower or sys.platform != "win32":
+        env["no_proxy"] = merged
+    return env
+
+
+def gateway_exit_event_name(port: int) -> str:
+    return f"Local\\AgyGeminiGatewayExit_{int(port)}"
+
+
+def relay_exit_event_name(port: int) -> str:
+    return f"Local\\AgyGeminiRelayExit_{int(port)}"
+
+
+def watchdog_exit_event_name(mutex_name: str) -> str:
+    digest = hashlib.sha256((mutex_name or LEGACY_DEFAULT_MUTEX).encode("utf-8")).hexdigest()[:12]
+    return f"Local\\AgyGeminiWatchdogExit_{digest}"
+
+
+def signal_named_exit_event(event_name: str) -> bool:
+    """Signal a running process listening on a Windows named kernel event to exit gracefully."""
+    if sys.platform != "win32" or not event_name:
+        return False
+    EVENT_MODIFY_STATE = 0x0002
+    k32 = _kernel32()
+    handle = k32.OpenEventW(EVENT_MODIFY_STATE, False, event_name)
+    if not handle:
+        return False
+    try:
+        return bool(k32.SetEvent(handle))
+    finally:
+        k32.CloseHandle(handle)
+
+
+def start_named_exit_event_watcher(
+    event_name: str,
+    on_signal: Callable[[], None],
+) -> threading.Thread | None:
+    """Start a daemon thread waiting on a Windows named kernel event for graceful exit."""
+    if sys.platform != "win32" or not event_name:
+        return None
+
+    def _watch() -> None:
+        k32 = _kernel32()
+        handle = k32.CreateEventW(None, True, False, event_name)
+        if not handle:
+            return
+        try:
+            k32.ResetEvent(handle)
+            rc = k32.WaitForSingleObject(handle, 0xFFFFFFFF)
+            if rc == 0:
+                on_signal()
+        finally:
+            k32.CloseHandle(handle)
+
+    thread = threading.Thread(target=_watch, name=f"exit-event-{event_name[-16:]}", daemon=True)
+    thread.start()
+    return thread
 
 
 class _PosixMutexHandle:
